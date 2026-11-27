@@ -1,0 +1,352 @@
+import AppKit
+
+/// 设置窗口：把散落在右键菜单里的配置收拢到一页（`⌘,` 打开）
+final class SettingsController: NSWindowController {
+    private let store: Store
+    private var delaySlider: NSSlider?
+    private var delayLabel: NSTextField?
+    private var openRecorder: KeyRecorder?
+    private var toggleRecorder: KeyRecorder?
+    private var conflictLabel: NSTextField?
+    private var importLabel: NSTextField?
+
+    /// 快捷键改完后回调，由 AppDelegate 重新注册全局热键
+    var onHotKeysChanged: (() -> Void)?
+
+    init(store: Store) {
+        self.store = store
+        super.init(window: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
+
+    func show() {
+        if window == nil { buildWindow() }
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - 构建
+
+    private func buildWindow() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 420),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "设置"
+        window.isReleasedWhenClosed = false
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.spacing = 18
+        root.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView?.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 16),
+            root.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 16),
+            root.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -16),
+            root.bottomAnchor.constraint(lessThanOrEqualTo: window.contentView!.bottomAnchor, constant: -16)
+        ])
+
+        root.addArrangedSubview(generalSection())
+        root.addArrangedSubview(hoverSection())
+        root.addArrangedSubview(shortcutSection())
+        root.addArrangedSubview(dataSection())
+        root.addArrangedSubview(aboutSection())
+
+        self.window = window
+    }
+
+    // MARK: - 分组
+
+    private func generalSection() -> NSView {
+        let box = section(title: "通用")
+        box.addArrangedSubview(checkRow(
+            title: "开机时自动启动 BarTools",
+            state: store.launchAtLogin,
+            toggle: { self.store.launchAtLogin = $0 }
+        ))
+        box.addArrangedSubview(checkRow(
+            title: "面板失去焦点后自动关闭",
+            state: store.closeOnResign,
+            toggle: { self.store.closeOnResign = $0 }
+        ))
+        box.addArrangedSubview(checkRow(
+            title: "记住面板上次打开的位置",
+            state: store.rememberPanelFrame,
+            toggle: { self.store.rememberPanelFrame = $0 }
+        ))
+        box.addArrangedSubview(checkRow(
+            title: "启用搜索框",
+            state: store.searchEnabled,
+            toggle: { self.store.searchEnabled = $0 }
+        ))
+        return box
+    }
+
+    private func hoverSection() -> NSView {
+        let box = section(title: "悬停展开")
+        box.addArrangedSubview(checkRow(
+            title: "鼠标停在状态栏图标上自动展开",
+            state: store.hoverOpen,
+            toggle: { self.store.hoverOpen = $0 }
+        ))
+
+        let delayRow = NSStackView()
+        delayRow.orientation = .horizontal
+        delayRow.spacing = 10
+        let slider = NSSlider(value: store.hoverDelay, minValue: 0.3, maxValue: 2.0,
+                              target: self, action: #selector(delayChanged(_:)))
+        slider.isContinuous = true
+        slider.doubleValue = store.hoverDelay
+        let label = NSTextField(labelWithString: Self.delayText(store.hoverDelay))
+        label.font = Theme.font(12)
+        label.textColor = Theme.tertiary
+        label.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        delayRow.addArrangedSubview(slider)
+        delayRow.addArrangedSubview(label)
+        delaySlider = slider
+        delayLabel = label
+        box.addArrangedSubview(delayRow)
+        return box
+    }
+
+    private func shortcutSection() -> NSView {
+        let box = section(title: "快捷键")
+
+        let openRec = KeyRecorder(binding: store.openPanelBinding)
+        openRecorder = openRec
+        openRec.setAccessibilityLabel("打开面板快捷键")
+        openRec.onChange = { [weak self] newBinding in
+            guard let self else { return }
+            if newBinding == self.store.toggleMenuBarBinding {
+                self.showConflict("两组快捷键不能相同")
+                openRec.setBinding(self.store.openPanelBinding)
+                return
+            }
+            self.clearConflict()
+            self.store.openPanelBinding = newBinding
+            self.onHotKeysChanged?()
+        }
+
+        let toggleRec = KeyRecorder(binding: store.toggleMenuBarBinding)
+        toggleRecorder = toggleRec
+        toggleRec.setAccessibilityLabel("收起展开菜单栏快捷键")
+        toggleRec.onChange = { [weak self] newBinding in
+            guard let self else { return }
+            if newBinding == self.store.openPanelBinding {
+                self.showConflict("两组快捷键不能相同")
+                toggleRec.setBinding(self.store.toggleMenuBarBinding)
+                return
+            }
+            self.clearConflict()
+            self.store.toggleMenuBarBinding = newBinding
+            self.onHotKeysChanged?()
+        }
+
+        box.addArrangedSubview(recorderRow(title: "打开面板", recorder: openRec))
+        box.addArrangedSubview(recorderRow(title: "收起 / 展开菜单栏", recorder: toggleRec))
+
+        let conflict = NSTextField(labelWithString: "")
+        conflict.font = Theme.font(11)
+        conflict.textColor = NSColor.systemRed
+        conflict.isHidden = true
+        conflictLabel = conflict
+        box.addArrangedSubview(conflict)
+
+        let resetButton = NSButton(title: "恢复默认快捷键", target: nil, action: nil)
+        resetButton.isBordered = false
+        resetButton.font = Theme.font(12)
+        resetButton.contentTintColor = Theme.secondary
+        let resetBox = ActionBox { [weak self] in
+            guard let self else { return }
+            self.store.openPanelBinding = .default
+            self.store.toggleMenuBarBinding = .defaultToggle
+            self.openRecorder?.setBinding(.default)
+            self.toggleRecorder?.setBinding(.defaultToggle)
+            self.clearConflict()
+            self.onHotKeysChanged?()
+        }
+        objc_setAssociatedObject(resetButton, "actionBox", resetBox, .OBJC_ASSOCIATION_RETAIN)
+        resetButton.target = resetBox
+        resetButton.action = #selector(ActionBox.invoke)
+        box.addArrangedSubview(resetButton)
+        return box
+    }
+
+    private func recorderRow(title: String, recorder: KeyRecorder) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 10
+        let titleLabel = NSTextField.label(title, size: 13, color: Theme.secondary)
+        row.addArrangedSubview(titleLabel)
+        row.addArrangedSubview(NSView())
+        row.addArrangedSubview(recorder)
+        return row
+    }
+
+    private func showConflict(_ message: String) {
+        conflictLabel?.stringValue = message
+        conflictLabel?.isHidden = false
+    }
+
+    private func clearConflict() {
+        conflictLabel?.isHidden = true
+    }
+
+    private func dataSection() -> NSView {
+        let box = section(title: "数据")
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 16
+        let exportBtn = linkButton(title: "导出备份", action: #selector(exportBackup))
+        let importBtn = linkButton(title: "导入恢复", action: #selector(importBackup))
+        row.addArrangedSubview(exportBtn)
+        row.addArrangedSubview(importBtn)
+        box.addArrangedSubview(row)
+
+        let note = NSTextField(labelWithString: "备份包含隐藏名单、忽略名单、收纳栏、偏好与快捷键")
+        note.font = Theme.font(11)
+        note.textColor = Theme.tertiary
+        note.maximumNumberOfLines = 0
+        note.lineBreakMode = .byWordWrapping
+        box.addArrangedSubview(note)
+
+        let result = NSTextField(labelWithString: "")
+        result.font = Theme.font(11)
+        result.isHidden = true
+        importLabel = result
+        box.addArrangedSubview(result)
+        return box
+    }
+
+    @objc private func exportBackup() {
+        guard let data = store.backupData() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        let stamp = Self.backupStamp()
+        panel.nameFieldStringValue = "BarTools备份-\(stamp).json"
+        panel.title = "导出 BarTools 配置备份"
+        panel.beginSheetModal(for: window!) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            do { try data.write(to: url, options: .atomic) } catch {
+                self?.showImportResult(false, message: "导出失败")
+            }
+        }
+    }
+
+    @objc private func importBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.title = "选择 BarTools 备份文件"
+        panel.beginSheetModal(for: window!) { [weak self] response in
+            guard response == .OK, let url = panel.url,
+                  let data = try? Data(contentsOf: url) else { return }
+            do {
+                try self?.store.restoreBackup(data: data)
+                self?.onHotKeysChanged?()
+                self?.showImportResult(true, message: "已恢复备份配置")
+            } catch {
+                self?.showImportResult(false, message: "备份文件格式不正确")
+            }
+        }
+    }
+
+    private func showImportResult(_ ok: Bool, message: String) {
+        guard let importLabel else { return }
+        importLabel.stringValue = message
+        importLabel.textColor = ok ? NSColor.systemGreen : NSColor.systemRed
+        importLabel.isHidden = false
+    }
+
+    private static func backupStamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmm"
+        return f.string(from: Date())
+    }
+
+    private func aboutSection() -> NSView {
+        let box = section(title: "关于")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        box.addArrangedSubview(infoRow(title: "版本", value: version))
+
+        let logRow = NSStackView()
+        logRow.orientation = .horizontal
+        logRow.spacing = 16
+        let openLog = linkButton(title: "打开日志文件", action: #selector(openLogFile))
+        let revealLog = linkButton(title: "在访达中显示", action: #selector(revealLogFile))
+        logRow.addArrangedSubview(openLog)
+        logRow.addArrangedSubview(revealLog)
+        box.addArrangedSubview(logRow)
+        return box
+    }
+
+    private func linkButton(title: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.isBordered = false
+        button.font = Theme.font(12)
+        button.contentTintColor = Theme.secondary
+        button.setAccessibilityLabel(title)
+        return button
+    }
+
+    @objc private func openLogFile() {
+        NSWorkspace.shared.open(BTLog.logFileURL)
+    }
+
+    @objc private func revealLogFile() {
+        NSWorkspace.shared.activateFileViewerSelecting([BTLog.logFileURL])
+    }
+
+    // MARK: - 行组件
+
+    private func section(title: String) -> NSStackView {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.spacing = 10
+        stack.alignment = .leading
+        let titleLabel = NSTextField.label(title, size: 12, weight: .semibold, color: Theme.secondary)
+        stack.addArrangedSubview(titleLabel)
+        return stack
+    }
+
+    private func checkRow(title: String, state: Bool, toggle: @escaping (Bool) -> Void) -> NSView {
+        let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+        button.state = state ? .on : .off
+        button.font = Theme.font(13)
+        let box = ActionBox { toggle(button.state == .on) }
+        objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
+        button.target = box
+        button.action = #selector(ActionBox.invoke)
+        return button
+    }
+
+    private func infoRow(title: String, value: String) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 10
+        let titleLabel = NSTextField.label(title, size: 13, color: Theme.secondary)
+        let valueLabel = NSTextField.label(value, size: 12, color: Theme.tertiary)
+        valueLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        row.addArrangedSubview(titleLabel)
+        row.addArrangedSubview(NSView())
+        row.addArrangedSubview(valueLabel)
+        return row
+    }
+
+    @objc private func delayChanged(_ slider: NSSlider) {
+        let value = round(slider.doubleValue * 10) / 10
+        store.hoverDelay = value
+        delayLabel?.stringValue = Self.delayText(value)
+    }
+
+    private static func delayText(_ value: TimeInterval) -> String {
+        String(format: "%.1fs", value)
+    }
+}

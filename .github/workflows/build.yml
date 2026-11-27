@@ -1,0 +1,62 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # macos-14 是 Apple Silicon（arm64）机器，交叉编 x86_64 后可 lipo 成通用二进制
+    runs-on: macos-14
+    env:
+      BT_ARCHS: "arm64,x86_64"
+      # CI 上没有自签证书，走 ad-hoc 签名；本地构建仍会优先用 BarTools Self-Signed
+      BT_SIGN_ID: "-"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcode-select -p
+          swift --version
+          SDK=$(xcrun --show-sdk-path)
+          echo "SDK: $SDK"
+
+      - name: Build
+        run: |
+          chmod +x build.sh package.sh install.sh
+          ./build.sh
+          lipo -info build/BarTools.app/Contents/MacOS/BarTools
+          codesign --verify --verbose build/BarTools.app
+
+      - name: Package
+        id: package
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)
+          NAME="BarTools-${VERSION}-macOS-universal.zip"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/BarTools.app "dist/${NAME}"
+          (cd dist && shasum -a 256 "${NAME}" > "${NAME}.sha256")
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BarTools-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.sha256
+          generate_release_notes: true

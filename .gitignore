@@ -1,0 +1,22 @@
+# 构建产物：本地编译生成，不进仓库
+build/
+dist/
+*.app/
+*.app/**
+*.zip
+*.sha256
+
+
+# 本机 / Xcode 杂项
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.swiftmodule
+*.o
+*.dSYM/
+
+# 面板截图：菜单栏里全是本机应用，属于个人环境，只留本地
+docs/preview-*.png
+docs/probe-*.png
+docs/*.png.tmp
+docs/icon

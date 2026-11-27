@@ -1,0 +1,409 @@
+import AppKit
+import Combine
+
+/// 菜单栏分区板：一个页面上下两段——上面是「已收进面板」，下面是「还在菜单栏」。
+/// 点一下图标就在两段之间搬一次，按住拖动到另一段也一样。
+final class MenuBarBoard: NSView {
+    struct Item: Identifiable {
+        let id: String          // "app:<bundleID>" / "sys:<index>"
+        let name: String
+        let icon: NSImage
+        let hidden: Bool
+        let searchKey: String
+        /// 菜单栏项标题里的未读数（"13" / "99+"），画在图标右上角，与 App 图标上的角标一致
+        var badge: String?
+
+        init(id: String, name: String, icon: NSImage, hidden: Bool, searchKey: String, badge: String? = nil) {
+            self.id = id
+            self.name = name
+            self.icon = icon
+            self.hidden = hidden
+            self.searchKey = searchKey
+            self.badge = badge
+        }
+    }
+
+    /// 从条目 id 解析 bundle id；系统项（sys:）返回 nil
+    static func bundleID(of id: String) -> String? {
+        guard id.hasPrefix("app:") else { return nil }
+        return String(id.dropFirst(4)).split(separator: "@").first.map(String.init)
+    }
+
+    private let store: Store
+    private let scroll = NSScrollView()
+    private let canvas = BoardCanvas()
+    /// 顶部固定分段栏：唯一的状态/数量/批量动作出口
+    private let sectionBar = BoardSectionBar()
+
+    /// 分区板过滤词：非空时上下两区按名称 / 拼音首字母筛选
+    /// 过滤词一变就要重算两段内容：只在 reload 里把 filterQuery 传给 canvas 的话，
+    /// 「刚创建完再赋过滤词」这条路径不会刷新，输入关键词后画面不动
+    var filterQuery: String = "" {
+        didSet {
+            guard filterQuery != oldValue else { return }
+            setNeedsReload()
+        }
+    }
+
+    /// 可接收键盘方向键的格子视图，供面板串接 Tab 焦点环
+    var keyboardView: NSView { canvas }
+
+    /// 条目增减导致所需高度变化时回传给面板，让窗口跟着长/缩
+    var onContentHeightChange: ((CGFloat) -> Void)?
+    /// 收起 / 展开面板：由分段栏右端的 chevron 触发
+    var onToggleCollapsed: (() -> Void)?
+    /// 收起态只露一行图标：画布高度裁到一行，滚动整体交给展开态
+    private(set) var collapsed = false
+
+    /// 新手引导条在场时不给收起入口（收起会把引导挤爆）
+    var showsCollapseToggle = true {
+        didSet { sectionBar.setToggleHidden(!showsCollapseToggle) }
+    }
+
+    func setCollapsed(_ value: Bool) {
+        guard collapsed != value else { return }
+        collapsed = value
+        sectionBar.setCollapsed(value)
+        scroll.hasVerticalScroller = !value
+        scroll.verticalScrollElasticity = value ? .none : .automatic
+        layoutCanvas()
+        onContentHeightChange?(requiredHeight)
+    }
+
+    private var bag = Set<AnyCancellable>()
+
+    init(store: Store) {
+        self.store = store
+        super.init(frame: .zero)
+        build()
+        reload()
+
+        // 菜单栏扫描是异步的，扫到新图标后自动重画
+        store.$menuBarItems.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.setNeedsReload() }
+            .store(in: &bag)
+        store.$hiddenApps.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.setNeedsReload() }
+            .store(in: &bag)
+        store.$hiddenSystemItems.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.setNeedsReload() }
+            .store(in: &bag)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
+
+    // MARK: - 组装
+
+    private func build() {
+        sectionBar.translatesAutoresizingMaskIntoConstraints = false
+        sectionBar.onCollapseAll = { [weak self] in
+            self?.store.collapseAllApps()
+            self?.reload()
+        }
+        sectionBar.onToggleCollapsed = { [weak self] in self?.onToggleCollapsed?() }
+        sectionBar.onExpandAll = { [weak self] in
+            self?.store.expandAllApps()
+            self?.reload()
+        }
+        addSubview(sectionBar)
+
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = canvas
+        addSubview(scroll)
+
+        // 滚到下半段时让分段栏切换高亮，充当「我现在在哪一区」的位置指示
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollBoundsChanged),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView
+        )
+
+        canvas.onToggle = { [weak self] item in self?.toggle(item) }
+        canvas.onReorder = { [weak self] hidden, visible in
+            self?.store.saveBoardOrder(hidden.map(\.id) + visible.map(\.id))
+        }
+        canvas.onIgnore = { [weak self] item in
+            guard let bid = MenuBarBoard.bundleID(of: item.id) else { return }
+            self?.store.ignoreApp(bid)
+            self?.reload()
+        }
+        canvas.onReveal = { [weak self] item in
+            guard let bid = MenuBarBoard.bundleID(of: item.id),
+                  let path = self?.store.appPath(for: bid) else { return }
+            NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
+        }
+        canvas.onActivate = { [weak self] item in
+            guard let self else { return }
+            if item.id.hasPrefix("sys:") {
+                // 系统图标没有可打开的应用，只用一句提示，不擅自拉起系统设置
+                self.store.showToast("系统图标没有可打开的应用，拖动可移入面板")
+                return
+            }
+            guard let bundleID = Self.bundleID(of: item.id) else { return }
+            btlog("activate \(bundleID)")
+            self.store.activateApp(bundleID)
+            closePanel()
+        }
+        canvas.onCopyID = { [weak self] item in
+            guard let bid = MenuBarBoard.bundleID(of: item.id) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(bid, forType: .string)
+            self?.store.showToast("已复制标识")
+        }
+
+        NSLayoutConstraint.activate([
+            sectionBar.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            sectionBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            sectionBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            sectionBar.heightAnchor.constraint(equalToConstant: 26),
+
+            scroll.topAnchor.constraint(equalTo: sectionBar.bottomAnchor, constant: 4),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    // MARK: - 数据
+
+    /// 上一轮条目签名：内容集合 / 顺序未变时跳过重绘，避免扫描波动触发整板闪烁
+    private var lastContentSignature = ""
+
+    /// 刚放回菜单栏、AX 扫描尚未确认的 App：先占位，避免图标「点一下就消失」再蹦出来
+    private var pendingVisibleApps: Set<String> = []
+
+    /// 同一轮里多个 publisher 会同时变化（例如隐藏名单 + 系统项一起改），
+    /// 直接连调 reload 会把 items 列表、SF Symbol、两遍高度计算白跑一次
+    private var reloadScheduled = false
+
+    func setNeedsReload() {
+        guard !reloadScheduled else { return }
+        reloadScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reloadScheduled = false
+            self.reload()
+        }
+    }
+
+    func reload() {
+        // 注意：这里绝对不能主动 scanMenuBar()——扫描完成会更新 menuBarItems，
+        // 再触发一次 reload，形成死循环（实测把 CPU 打到 90%、整机卡顿）
+        store.scanMenuBarIfStale(15)
+        let hidden = sorted(hiddenItems())
+        let visible = sorted(visibleItems())
+        // 签名要带上「在哪一段」：只认集合会让条目跨段搬移时签名不变，界面就不刷新；
+        // 段内顺序依旧忽略，扫描抖动不该触发整板重绘
+        let signature = "H:" + Set(hidden.map(\.id)).sorted().joined(separator: ",")
+            + "|V:" + Set(visible.map(\.id)).sorted().joined(separator: ",")
+        canvas.filterQuery = filterQuery
+        if signature != lastContentSignature {
+            btlog("board changed hidden=\(hidden.count) visible=\(visible.count) V=[\(visible.map(\.id).joined(separator: "|"))]")
+            lastContentSignature = signature
+            canvas.setSections(hidden: hidden, visible: visible)
+        }
+        layoutCanvas()
+        sectionBar.update(hiddenCount: hidden.count, visibleCount: visible.count)
+        updateSectionBarActive()
+        onContentHeightChange?(requiredHeight)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - 分段栏 / 滚动
+
+    @objc private func scrollBoundsChanged() {
+        updateSectionBarActive()
+    }
+
+    /// 视口中线落在哪一区，分段栏就高亮哪一区；内容一屏放得下时两区同色，不虚构「当前区」
+    private func updateSectionBarActive() {
+        let viewport = scroll.contentSize.height
+        guard canvas.frame.height > viewport + 1 else {
+            sectionBar.setNeutral()
+            return
+        }
+        let center = scroll.contentView.bounds.origin.y + viewport / 2
+        sectionBar.setActive(hidden: center < canvas.sectionBoundary(forWidth: scroll.contentSize.width))
+    }
+
+    /// 内容能全部放下就长到内容高度，放不下封顶后滚动
+    var requiredHeight: CGFloat {
+        if collapsed { return Theme.collapsedRowHeight + 36 }
+        let content = canvas.contentHeight(forWidth: Theme.width)
+        return min(440, max(180, content + 36))
+    }
+
+    override func layout() {
+        super.layout()
+        layoutCanvas()
+    }
+
+    private func layoutCanvas() {
+        let width = scroll.contentSize.width
+        guard width > 10 else { return }
+        let height = collapsed ? Theme.collapsedRowHeight : canvas.contentHeight(forWidth: width)
+        canvas.setFrameSize(NSSize(width: width, height: height))
+        updateSectionBarActive()
+    }
+
+    /// 系统图标按真实菜单栏的形态渲染（等比、电池带电量与充电闪电、时间是文字）
+    private func systemIcon(_ entry: SystemMenuBarCatalog.Item) -> NSImage {
+        SystemGlyph.image(for: entry, box: 32)
+    }
+
+    /// 按用户拖动过的顺序排，没排过的接在原顺序后面
+    private func sorted(_ items: [Item]) -> [Item] {
+        guard !store.boardOrder.isEmpty else { return items }
+        let ranks = Dictionary(uniqueKeysWithValues: store.boardOrder.enumerated().map { ($1, $0) })
+        return items.enumerated().sorted { a, b in
+            let ra = ranks[a.element.id] ?? Int.max
+            let rb = ranks[b.element.id] ?? Int.max
+            return ra == rb ? a.offset < b.offset : ra < rb
+        }.map(\.element)
+    }
+
+    private func hiddenItems() -> [Item] {
+        var result: [Item] = []
+        let own = Bundle.main.bundleIdentifier
+
+        for bundleID in store.hiddenApps.sorted() where bundleID != own {
+            guard !store.isIgnored(bundleID) else { continue }
+            let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+            let bundle = path.flatMap { Bundle(path: $0) }
+            let name = app?.localizedName
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? bundleID
+            let icon = path.map { IconCache.shared.icon(path: $0) } ?? NSImage()
+            result.append(Item(id: "app:\(bundleID)", name: name, icon: icon, hidden: true,
+                               searchKey: AppCatalog.searchKey(for: name)))
+        }
+
+        for entry in SystemMenuBarCatalog.allItems where store.isSystemItemHidden(entry.index) {
+            let icon = systemIcon(entry)
+            result.append(Item(id: "sys:\(entry.index)", name: entry.name, icon: icon, hidden: true,
+                               searchKey: AppCatalog.searchKey(for: entry.name)))
+        }
+        return result.filter(matchesQuery)
+    }
+
+    /// 关键词匹配：名称包含，或拼音首字母 / 全拼包含
+    private func matchesQuery(_ item: Item) -> Bool {
+        let q = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        return item.name.lowercased().contains(q) || item.searchKey.contains(q)
+    }
+
+    private func visibleItems() -> [Item] {
+        var result: [Item] = []
+        let own = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+
+        // 1. 菜单栏上真实存在的第三方图标（按菜单栏从左到右的顺序）
+        for item in store.menuBarItems {
+            let app = NSRunningApplication(processIdentifier: item.pid)
+            guard let bundleID = app?.bundleIdentifier,
+                  bundleID != own, !store.isAppHidden(bundleID), !store.isIgnored(bundleID) else { continue }
+            let icon = IconCache.shared.icon(pid: item.pid)
+            // 同一个 App 在菜单栏上可能有多枚图标，按扫描 id 区分；名字用 AX 标题区分
+            let base = app?.localizedName ?? item.appName
+            let extra = item.title
+            // 未读数单独抽出来画角标：名字只留 App 名，与菜单栏 / Dock 上「图标 + 右上角红点」一致
+            let badge = Self.badge(from: extra)
+            let label = badge != nil
+                ? base
+                : ((extra.isEmpty || extra == base || extra == "未知图标") ? base : "\(base)·\(extra)")
+            let key = seen.insert(bundleID).inserted ? "app:\(bundleID)" : "app:\(bundleID)@\(item.id)"
+            result.append(Item(id: key, name: label, icon: icon, hidden: false,
+                               searchKey: AppCatalog.searchKey(for: label), badge: badge))
+        }
+
+        // 1.5 刚放回菜单栏、扫描还没跟上的 App：先占位，等扫描确认后再交回正常流程
+        pendingVisibleApps.subtract(seen)
+        for bundleID in pendingVisibleApps.sorted() where !seen.contains(bundleID) {
+            guard !store.isAppHidden(bundleID), !store.isIgnored(bundleID),
+                  let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
+            seen.insert(bundleID)
+            let name = app.localizedName ?? bundleID
+            result.append(Item(id: "app:\(bundleID)", name: name,
+                               icon: IconCache.shared.icon(pid: app.processIdentifier),
+                               hidden: false,
+                               searchKey: AppCatalog.searchKey(for: name)))
+        }
+
+        // 2. 少数 App 的菜单栏图标不走辅助功能（NSStatusItem 没暴露 AX），扫不到但白名单照样能隐藏。
+        //    候选 = 已知个案 + 偏好域探测到的（StatusItemProbe），不广撒网
+        let extraBundleIDs = Self.menuBarAppsWithoutAX + Array(store.noAXMenuBarApps).sorted()
+        for bundleID in extraBundleIDs {
+            guard !seen.contains(bundleID), !store.isAppHidden(bundleID), !store.isIgnored(bundleID),
+                  let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
+            seen.insert(bundleID)
+            let icon = IconCache.shared.icon(pid: app.processIdentifier)
+            let name = app.localizedName ?? bundleID
+            result.append(Item(id: "app:\(bundleID)",
+                               name: name,
+                               icon: icon, hidden: false,
+                               searchKey: AppCatalog.searchKey(for: name)))
+        }
+
+        // 3. 还在菜单栏的系统图标
+        for entry in SystemMenuBarCatalog.allItems where !store.isSystemItemHidden(entry.index) {
+            let icon = systemIcon(entry)
+            result.append(Item(id: "sys:\(entry.index)", name: entry.name, icon: icon, hidden: false,
+                               searchKey: AppCatalog.searchKey(for: entry.name)))
+        }
+        return result.filter(matchesQuery)
+    }
+
+    /// 菜单栏项标题是「纯未读数」（13 / 99+ / 1,024）时当作角标；带任何文字就仍按名称后缀处理，
+    /// 免得把 "Docker Desktop 运行中" 这类状态标题误判成数字
+    /// 菜单栏项标题是「纯未读数」（13 / 99+ / 13条）时当作角标；带任何 App 名或状态词就仍按名称后缀处理，
+    /// 免得把 "Clash Verge" / "Docker Desktop 运行中" 这类标题误判成数字
+    static func badge(from title: String) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 8 else { return nil }
+        // 允许数字旁的标点与「条 / 未读 / 新消息」这类量词，但标题里一旦出现 App 名或状态词就交回名称后缀
+        let allowed = Set("+,，、· 　条未读消息新")
+        guard trimmed.allSatisfy({ $0.isNumber || allowed.contains($0) }) else { return nil }
+        let digits = trimmed.filter { $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        return trimmed.contains("+") ? digits + "+" : digits
+    }
+
+    /// AX 扫不到菜单栏项、但确实有菜单栏图标的 App。
+    /// 现在由 StatusItemProbe 自动发现（偏好域里的 NSStatusItem 位置键），这里只作为
+    /// 个别漏网情况的手工兜底通道，一般留空。
+    private static let menuBarAppsWithoutAX: [String] = []
+
+    private func toggle(_ item: Item) {
+        let idParts = item.id.split(separator: ":", maxSplits: 1).map(String.init)
+        guard idParts.count == 2 else { return }
+        if idParts[0] == "app" {
+            // 同一 App 的第二枚图标 id 形如 app:bundle@pid-index-x，隐藏粒度仍是整个 App
+            let bundleID = idParts[1].split(separator: "@").first.map(String.init) ?? idParts[1]
+            let willHide = !item.hidden
+            if willHide {
+                pendingVisibleApps.remove(bundleID)
+            } else {
+                pendingVisibleApps.insert(bundleID)
+                // 图标重新画出来需要一帧，稍后再扫一次让 AX 结果回到一致状态
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.store.scanMenuBarIfStale(0)
+                }
+            }
+            btlog("toggle \(bundleID) -> hidden=\(willHide) hiddenNow=\(store.hiddenApps.count) pending=\(pendingVisibleApps.count)")
+            store.setAppHidden(bundleID, hidden: willHide)
+        } else if let index = Int(idParts[1]) {
+            store.setSystemItemHidden(index, hidden: !item.hidden)
+        }
+        reload()
+    }
+}
