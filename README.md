@@ -114,6 +114,8 @@ build.sh / package.sh / install.sh
 
 ## CI
 
+变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 `.github/workflows/build.yml`：
 
 - push / PR：`macos-15` 上编 `arm64 + x86_64` 通用二进制、ad-hoc 签名，打包成 `BarTools-<版本>-macOS-universal.zip` + `.sha256`，作为 artifact 上传。
