@@ -12,8 +12,9 @@ permissions:
 
 jobs:
   build:
-    # macos-14 是 Apple Silicon（arm64）机器，交叉编 x86_64 后可 lipo 成通用二进制
-    runs-on: macos-14
+    # macos-latest 是 Apple Silicon 机器，交叉编 x86_64 后可 lipo 成通用二进制。
+    # 别写死 macos-14：那个镜像在这个账号下不再分配 runner，任务会 1 秒被 cancelled
+    runs-on: macos-latest
     env:
       BT_ARCHS: "arm64,x86_64"
       # CI 上没有自签证书，走 ad-hoc 签名；本地构建仍会优先用 BarTools Self-Signed
