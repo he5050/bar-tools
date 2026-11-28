@@ -116,8 +116,10 @@ build.sh / package.sh / install.sh
 
 `.github/workflows/build.yml`：
 
-- push / PR：`macos-14` 上编 `arm64 + x86_64` 通用二进制、ad-hoc 签名，打包成 `BarTools-<版本>-macOS-universal.zip` + `.sha256`，作为 artifact 上传。
+- push / PR：`macos-15` 上编 `arm64 + x86_64` 通用二进制、ad-hoc 签名，打包成 `BarTools-<版本>-macOS-universal.zip` + `.sha256`，作为 artifact 上传。
 - 打 tag（`v*`）：同一个包自动发布到 GitHub Release，附校验和与自动生成的 release notes。
+- 发版步骤：改 `Resources/Info.plist` 的 `CFBundleShortVersionString` → `git tag -a v<版本> -m "BarTools <版本>" && git push origin v<版本>`。
+- **镜像标签要写死具体版本**（现在是 `macos-15`）：用 `macos-latest` 会随 GitHub 升级镜像悄悄变环境；写死过期的（例如 `macos-14`）则根本不分配 runner，run 会在 1 秒内变成 `cancelled`，特征是 job 的 `runner_name` 为空、`steps` 数为 0。
 
 本地复现 CI 结果：`BT_ARCHS="arm64,x86_64" BT_SIGN_ID="-" ./package.sh`。
 
