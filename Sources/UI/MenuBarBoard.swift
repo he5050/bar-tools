@@ -88,6 +88,10 @@ final class MenuBarBoard: NSView {
         store.$hiddenSystemItems.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.setNeedsReload() }
             .store(in: &bag)
+        // App 退出时 hiddenApps 不会变，但上段的格子必须跟着收起来
+        store.$runningAppRevision.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.setNeedsReload() }
+            .store(in: &bag)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
@@ -275,10 +279,12 @@ final class MenuBarBoard: NSView {
 
         for bundleID in store.hiddenApps.sorted() where bundleID != own {
             guard !store.isIgnored(bundleID) else { continue }
-            let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            // 上段画的是"我把它收进面板了"的 App，但只有它还在跑才有图标可收：
+            // App 退出后菜单栏上本来就没它了，板面再留一格就是点不动的幽灵
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
             let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
             let bundle = path.flatMap { Bundle(path: $0) }
-            let name = app?.localizedName
+            let name = app.localizedName
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? bundleID

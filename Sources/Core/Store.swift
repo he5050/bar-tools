@@ -209,6 +209,7 @@ final class Store: ObservableObject {
             let gone = self.lastRunningApps.subtracting(now)
             self.lastRunningApps = now
             btlog("app life +\(appeared.count) -\(gone.count) \(appeared.union(gone).sorted().prefix(3).joined(separator: ","))")
+            self.runningAppRevision += 1
             // 新起的 App 要过一会儿才把 NSStatusItem 挂到菜单栏上（实测 1~4s 都有），
             // 所以按 0.7/2/4s 补扫几次；退出的用进程判断，扫一次就够
             self.scanMenuBarLater(appeared.isEmpty ? [0.2] : [0.7, 2.0, 4.0])
@@ -216,6 +217,9 @@ final class Store: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         appLifeTimer = timer
     }
+
+    /// 运行中的 App 有增减就自增：上段（已收进面板的图标）要靠它判断哪一格该收起来
+    @Published private(set) var runningAppRevision = 0
 
     /// 结果真的变了才自增：面板靠它决定要不要回到密集扫描
     private(set) var menuBarRevision = 0
