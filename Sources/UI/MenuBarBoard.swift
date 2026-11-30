@@ -196,10 +196,10 @@ final class MenuBarBoard: NSView {
         store.scanMenuBarIfStale(15)
         let hidden = sorted(hiddenItems())
         let visible = sorted(visibleItems())
-        // 签名要带上「在哪一段」：只认集合会让条目跨段搬移时签名不变，界面就不刷新；
-        // 段内顺序依旧忽略，扫描抖动不该触发整板重绘
-        let signature = "H:" + Set(hidden.map(\.id)).sorted().joined(separator: ",")
-            + "|V:" + Set(visible.map(\.id)).sorted().joined(separator: ",")
+        // 签名要带上「在哪一段」和「段内顺序」：只认集合的话，菜单栏上图标换位、
+        // 或者两个同 id 条目相邻交换时签名不变，面板就一直停在旧顺序上不刷新
+        let signature = "H:" + hidden.map(\.id).joined(separator: ",")
+            + "|V:" + visible.map(\.id).joined(separator: ",")
         canvas.filterQuery = filterQuery
         if signature != lastContentSignature {
             btlog("board changed hidden=\(hidden.count) visible=\(visible.count) V=[\(visible.map(\.id).joined(separator: "|"))]")

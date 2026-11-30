@@ -198,19 +198,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// 面板开着的时候每 2.5s 增量扫一次：在别的 App 设置里刚开启的菜单栏图标，
     /// 不用关掉面板重开就能进来（扫描内部有防重入与时间闸）
-    private var refreshTick = 0
-    private var lastRevisionSeen = -1
-
     private func startMenuBarRefresh() {
         guard refreshTimer == nil else { return }
-        refreshTick = 0
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.refreshTick += 1
-            // 上一轮结果没变就隔一轮再扫（2.5s → 5s）；一变立刻回到密集扫描
-            let idle = self.store.menuBarRevision == self.lastRevisionSeen
-            if idle && self.refreshTick % 2 == 1 { return }
-            self.lastRevisionSeen = self.store.menuBarRevision
+            // 面板开着就一直按 2.5s 扫：先前"没变化就隔轮"的省电策略会让图标增减
+            // 多拖一轮（最长 5s + 扫描耗时），用户看到的就是"点了没反应、图标不刷新"
             self.store.scanMenuBarIfStale(2)
         }
     }

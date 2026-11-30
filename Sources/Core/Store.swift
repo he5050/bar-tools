@@ -166,6 +166,57 @@ final class Store: ObservableObject {
     private var lastMenuBarScan = Date.distantPast
     /// 扫描进行中：避免定时刷新和用户操作并发扫描
     private var menuBarScanInFlight = false
+    /// App 启停触发的补扫合并用：短时间内多次启停只扫一次
+    private var scanSoonWork: DispatchWorkItem?
+    /// 扫描进行中又收到扫描请求：本轮结束后立刻补一轮
+    private var scanAgainAfterCurrent = false
+
+    init() {
+        // 菜单栏图标的增减几乎都来自 App 启停。NSWorkspace 的启停通知在 macOS 上
+        // 并不可靠（实测收不到），所以自己盯"运行中的 App 集合"：一秒半比一次，
+        // 集合变了就补扫，比等面板 2.5s 轮询更跟手，开销只是枚举进程列表
+        startAppLifeWatch()
+    }
+
+    /// 合并短时间内的多次扫描请求后补扫一次
+    func scanMenuBarSoon(after delay: TimeInterval = 0.5) {
+        scanSoonWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.scanMenuBar() }
+        scanSoonWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 按几个时间点各补扫一次（不取消彼此）：App 刚启动时状态项是陆续出现的，
+    /// 只扫一次很容易扑空，白等 2.5s 轮询
+    private func scanMenuBarLater(_ delays: [TimeInterval]) {
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.scanMenuBar()
+            }
+        }
+    }
+
+    private var appLifeTimer: Timer?
+    private var lastRunningApps: Set<String> = []
+
+    private func startAppLifeWatch() {
+        lastRunningApps = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let now = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+            guard now != self.lastRunningApps else { return }
+            let appeared = now.subtracting(self.lastRunningApps)
+            let gone = self.lastRunningApps.subtracting(now)
+            self.lastRunningApps = now
+            btlog("app life +\(appeared.count) -\(gone.count) \(appeared.union(gone).sorted().prefix(3).joined(separator: ","))")
+            // 新起的 App 要过一会儿才把 NSStatusItem 挂到菜单栏上（实测 1~4s 都有），
+            // 所以按 0.7/2/4s 补扫几次；退出的用进程判断，扫一次就够
+            self.scanMenuBarLater(appeared.isEmpty ? [0.2] : [0.7, 2.0, 4.0])
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        appLifeTimer = timer
+    }
+
     /// 结果真的变了才自增：面板靠它决定要不要回到密集扫描
     private(set) var menuBarRevision = 0
     private let ioQueue = DispatchQueue(label: "bartools.store.io", qos: .userInitiated)
@@ -521,7 +572,7 @@ final class Store: ObservableObject {
 
     func scanMenuBar() {
         // 防重入：定时刷新 + 用户操作可能叠在一起，同时扫两遍既浪费又会让列表抖动
-        guard !menuBarScanInFlight else { return }
+        guard !menuBarScanInFlight else { scanAgainAfterCurrent = true; return }
         menuBarScanInFlight = true
         lastMenuBarScan = Date()
         refreshAXTrust()
@@ -545,13 +596,20 @@ final class Store: ObservableObject {
                 let mergedNoAX = self.mergeNoAXWithGrace(noAX)
                 if self.noAXMenuBarApps != mergedNoAX { self.noAXMenuBarApps = mergedNoAX }
             }
+            // 扫描期间又有人要扫：这一轮扫完马上补一轮，别把请求丢掉
+            DispatchQueue.main.async {
+                guard self.scanAgainAfterCurrent else { return }
+                self.scanAgainAfterCurrent = false
+                self.scanMenuBar()
+            }
         }
     }
 
-    /// 连续几轮扫不到的旧条目按轮淘汰：AX 偶发超时容错 3 轮（约 7.5s），
-    /// 但 App 确实关掉了菜单栏图标时必须下架，否则会留一条永远点不动的幽灵条目
+    /// 连续几轮扫不到的旧条目按轮淘汰：一次 AX 扫描经常漏掉两三个图标（实测 items 在
+    /// 11~15 之间跳），容错给到 6 轮（约 15s）。App 真退出时靠"进程不在"立刻下架，
+    /// 这条宽限只兜「App 还活着但撤了菜单栏图标」，晚十几秒消失不会误事
     private var itemMissTicks: [String: Int] = [:]
-    private static let missTolerance = 3
+    private static let missTolerance = 6
 
     private func mergeWithGrace(_ scanned: [MenuBarItemInfo]) -> [MenuBarItemInfo] {
         let scannedIDs = Set(scanned.map(\.id))

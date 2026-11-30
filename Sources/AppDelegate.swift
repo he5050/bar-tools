@@ -80,16 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Store.shared.refreshCatalog()
         }
 
-        // 应用启动 / 退出都增量扫一次菜单栏：新装的 App 一跑起来就出现在面板里，
-        // 退出后图标也立刻从面板消失（不用等下次打开面板才刷新）
-        for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didTerminateApplicationNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.scheduleMenuBarRescan()
-            }
-        }
+        // App 启停的监听统一放在 Store 里（自己盯运行中的 App 集合）：
+        // NSWorkspace 的 didLaunch/didTerminate 通知在本机实测收不到，别再挂一遍
 
         if ProcessInfo.processInfo.arguments.contains("--prefill") {
             Store.shared.debugPrefillShelf()
@@ -115,6 +107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hasFinishedLaunching = true
+
+        // 启动后先把菜单栏扫一遍：等用户第一次点开面板时数据已经备好，
+        // 不会先空着一块板、过一秒图标才蹦出来
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            Store.shared.scanMenuBar()
+        }
 
         if ProcessInfo.processInfo.arguments.contains("--settings") {
             settings.show()
@@ -161,15 +159,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if userInitiated, (statusOpen != noErr || statusToggle != noErr) {
             Store.shared.showToast("该快捷键已被占用，请换一组")
         }
-    }
-
-    /// 一批应用同时启动时只扫一次：去抖 1.2 秒，且不会和 open 面板时的刷新互相触发
-    private var launchRescanWork: DispatchWorkItem?
-    private func scheduleMenuBarRescan() {
-        launchRescanWork?.cancel()
-        let work = DispatchWorkItem { Store.shared.scanMenuBar() }
-        launchRescanWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
     /// 正在常驻的另一个同 bundle 进程（没有就返回 nil）
