@@ -860,9 +860,15 @@ final class PanelView: NSView, NSTextFieldDelegate {
     private func handleFieldTextChanged() {
         let text = searchField.stringValue
         if mode == .tidy {
-            // 分区板内跨栏过滤：留在 tidy，上下两区按关键词筛
+            // 分区板内跨栏过滤：只把词交给板子，别整页重建——
+            // refreshContent 会删掉 board 再新建一个，滚动位置和键盘选中跟着一起丢
             tidyQuery = text
-            refreshContent()
+            if let board {
+                board.filterQuery = text
+                notifyHeight()
+            } else {
+                refreshContent()
+            }
             return
         }
         // main 模式（启动墙 / 全目录搜索）：清空则回到分区板

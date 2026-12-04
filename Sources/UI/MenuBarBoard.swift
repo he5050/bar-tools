@@ -352,7 +352,7 @@ final class MenuBarBoard: NSView {
 
         // 2. 少数 App 的菜单栏图标不走辅助功能（NSStatusItem 没暴露 AX），扫不到但白名单照样能隐藏。
         //    候选 = 已知个案 + 偏好域探测到的（StatusItemProbe），不广撒网
-        let extraBundleIDs = Self.menuBarAppsWithoutAX + Array(store.noAXMenuBarApps).sorted()
+        let extraBundleIDs = Array(store.noAXMenuBarApps).sorted()
         for bundleID in extraBundleIDs {
             guard !seen.contains(bundleID), !store.isAppHidden(bundleID), !store.isIgnored(bundleID),
                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
@@ -388,11 +388,6 @@ final class MenuBarBoard: NSView {
         guard !digits.isEmpty else { return nil }
         return trimmed.contains("+") ? digits + "+" : digits
     }
-
-    /// AX 扫不到菜单栏项、但确实有菜单栏图标的 App。
-    /// 现在由 StatusItemProbe 自动发现（偏好域里的 NSStatusItem 位置键），这里只作为
-    /// 个别漏网情况的手工兜底通道，一般留空。
-    private static let menuBarAppsWithoutAX: [String] = []
 
     private func toggle(_ item: Item) {
         let idParts = item.id.split(separator: ":", maxSplits: 1).map(String.init)

@@ -78,6 +78,7 @@ final class BoardCanvas: NSView {
         visibleItems = visible
         selectedID = nil
         animator.host = self
+        needsLayout = true
         needsDisplay = true
     }
 
@@ -118,7 +119,9 @@ final class BoardCanvas: NSView {
         sectionBoundary(forWidth: width) + sectionGap / 2
     }
 
-    private func computeSlots(width: CGFloat) {
+    /// 只算几何：格子矩形与两段边界。**不碰视图层级、不碰无障碍树、不推动画**——
+    /// 这段会在 draw 里被调用（命中测试也要用它），而 AppKit 的绘制期不该改视图状态。
+    private func computeGeometry(width: CGFloat) {
         slots.removeAll()
         let metrics = gridMetrics(forWidth: width)
         let cols = metrics.cols
@@ -146,7 +149,10 @@ final class BoardCanvas: NSView {
         y += sectionGap
         visibleTop = y
         _ = place(visibleItems, inHidden: false, y: y)
+    }
 
+    /// 布局副作用：tooltip、无障碍元素、动画目标。只在 layout 里跑，且内容变了才重建
+    private func syncDecorations(width: CGFloat) {
         // tooltip 只在"格子集合真的变了"时重建：之前每次重绘都删了再加，鼠标划过面板时开销白白翻倍
         // 角标数字要进签名：未读数变了，tooltip 与 AX 标签都得跟着更新
         let tipSignature = slots.map { $0.item.id + "/" + ($0.item.badge ?? "") }.joined(separator: ",")
@@ -163,7 +169,8 @@ final class BoardCanvas: NSView {
         // 动画对齐：仅在格子集合 / 顺序 / 宽度变化时触发一次补间，避免每帧重置动画
         if tipSignature != lastSignature {
             lastSignature = tipSignature
-            let targets = Dictionary(uniqueKeysWithValues: slots.map { ($0.item.id, $0.rect) })
+            // 容忍重复 id：一个重复就 fatalError 把常驻进程干掉，风险远大于取第一条
+            let targets = Dictionary(slots.map { ($0.item.id, $0.rect) }, uniquingKeysWith: { first, _ in first })
 
             // 对比上一轮所属区：换了区就带一条抛物线，方向跟位移一致
             var arcs: [String: CGFloat] = [:]
@@ -205,9 +212,18 @@ final class BoardCanvas: NSView {
 
     // MARK: 绘制
 
+    override func layout() {
+        super.layout()
+        let width = bounds.width
+        guard width > 10 else { return }
+        computeGeometry(width: width)
+        syncDecorations(width: width)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let width = bounds.width
-        computeSlots(width: width)
+        // 绘制只算几何（纯值计算），动画/tooltip/AX 统一在 layout 里做
+        computeGeometry(width: width)
 
         let filtering = !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
@@ -443,7 +459,9 @@ final class BoardCanvas: NSView {
     }
 
     private func hitSlot(_ point: NSPoint) -> Slot? {
-        slots.first { $0.rect.contains(point) }
+        // 命中用最新几何：窗口刚 resize / 数据刚换、还没重绘时，slots 可能还是上一轮的位置
+        if bounds.width > 10 { computeGeometry(width: bounds.width) }
+        return slots.first { $0.rect.contains(point) }
     }
 
     /// 落点换算成该区里的插入下标
@@ -494,6 +512,7 @@ final class BoardCanvas: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let pressed else { return }
+        if bounds.width > 10 { computeGeometry(width: bounds.width) }
         let point = convert(event.locationInWindow, from: nil)
         if !dragging, hypot(point.x - downPoint.x, point.y - downPoint.y) > 6 {
             dragging = true
@@ -566,7 +585,10 @@ final class BoardCanvas: NSView {
         menu.addItem(NSMenuItem(title: "在访达中显示", action: #selector(contextReveal), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "复制标识", action: #selector(contextCopyID), keyEquivalent: ""))
         menu.items.forEach { $0.target = self }
+        // 菜单是独立窗口，弹出期间面板会 resign key：告诉面板这一段不是"点了别处"
+        PanelInteraction.beginMenu()
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        PanelInteraction.endMenu()
     }
 
     @objc private func contextOpen() {

@@ -115,14 +115,21 @@ enum StatusItemScanner {
 
         let children = elements(attribute(extras, kAXChildrenAttribute as CFString))
         var items: [MenuBarItemInfo] = []
-        for (offset, child) in children.enumerated() {
+        // 同名图标（一个 App 多枚）按出现顺序编号；编号只在同一 pid 内递增
+        var keyCounts: [String: Int] = [:]
+        for child in children {
             guard let frame = frame(of: child), frame.width > 4, frame.height > 4 else { continue }
             let title = text(child, kAXTitleAttribute as CFString)
                 ?? text(child, "AXDescription" as CFString)
                 ?? running.localizedName
                 ?? "未知图标"
+            let key = stableKey(title)
+            let ordinal = keyCounts[key, default: 0]
+            keyCounts[key] = ordinal + 1
             items.append(MenuBarItemInfo(
-                id: "\(pid)-\(offset)",   // 只认进程与序号，坐标会抖动
+                // 不能用 children 下标：一次漏扫会让后面图标的下标整体漂移，id 全变，
+                // 面板就会"旧格子还在、新格子又淡入一份"。用 标题（去掉会变的数字）+ 同名序号
+                id: "\(pid)-\(key)-\(ordinal)",
                 pid: pid,
                 appName: running.localizedName ?? "未知应用",
                 title: title,
@@ -130,6 +137,15 @@ enum StatusItemScanner {
             ))
         }
         return (items, false)
+    }
+
+    /// 标题里的数字是未读数（13 / 99+），会随消息变化；剥掉数字再当 id，避免角标一变就换 id
+    private static func stableKey(_ title: String) -> String {
+        let stripped = title.unicodeScalars.filter { !CharacterSet.decimalDigits.contains($0) }
+        let raw = String(String.UnicodeScalarView(stripped))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "_")
+        return raw.isEmpty ? "item" : String(raw.prefix(24))
     }
 
     /// AXExtrasMenuBar，失败时短暂退让重试（典型场景：App 刚启动，AX 服务尚未就绪）

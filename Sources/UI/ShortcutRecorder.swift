@@ -35,6 +35,8 @@ enum ShortcutString {
 final class KeyRecorder: NSControl {
     /// 捕获到新绑定后回调
     var onChange: ((KeyBinding) -> Void)?
+    /// 录到了不可用的组合（没有任何 ⌃/⌥/⌘ 修饰键）：交回上层提示，不提交
+    var onInvalid: ((String) -> Void)?
 
     private var binding: KeyBinding
     private var recording = false
@@ -97,10 +99,14 @@ final class KeyRecorder: NSControl {
         guard let chars = event.charactersIgnoringModifiers,
               !chars.isEmpty,
               chars.first?.isLetter == true || chars.first?.isNumber == true else { return }
-        let binding = KeyBinding(
-            keyCode: UInt32(event.keyCode),
-            modifiers: KeyBinding.carbonModifiers(from: event.modifierFlags)
-        )
+        let mods = KeyBinding.carbonModifiers(from: event.modifierFlags)
+        // 必须带 ⌃ / ⌥ / ⌘：注册成单独的字母键会把这个键在系统范围内吃掉，
+        // 用户在哪儿打字都打不出这个字母
+        guard mods & UInt32(controlKey) != 0 || mods & UInt32(optionKey) != 0 || mods & UInt32(cmdKey) != 0 else {
+            onInvalid?("快捷键需要带上 ⌃ / ⌥ / ⌘")
+            return
+        }
+        let binding = KeyBinding(keyCode: UInt32(event.keyCode), modifiers: mods)
         recording = false
         self.binding = binding
         onChange?(binding)

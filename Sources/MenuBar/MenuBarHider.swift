@@ -124,6 +124,11 @@ final class MenuBarHider {
     @discardableResult
     func collapse(hiding hidden: Set<String>, systemItems hiddenSystem: Set<Int> = []) -> Bool {
         guard isAvailable else { return false }
+        // 集合没变就别重建断言：每次 rebuild 都要先撤旧断言，撤的一瞬间所有已隐藏图标
+        // 会重新画出来再消失（整条菜单栏闪一下）。扫描后的对齐、重复点同一项都会走到这里
+        if isCollapsed, hidden == hiddenBundleIDs, hiddenSystem == hiddenSystemItems {
+            return true
+        }
         hiddenBundleIDs = hidden
         hiddenSystemItems = hiddenSystem
         rebuildAssertion()

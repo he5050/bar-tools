@@ -4,6 +4,24 @@ extension Notification.Name {
     static let barToolsPanelWillShow = Notification.Name("BarToolsPanelWillShow")
     static let barToolsRequestClose = Notification.Name("BarToolsRequestClose")
     static let barToolsOpenSettings = Notification.Name("BarToolsOpenSettings")
+    /// 面板里的右键菜单关闭了：菜单期间面板会失去 key，关闭后要判断是否把焦点还回来
+    static let barToolsMenuDidClose = Notification.Name("BarToolsMenuDidClose")
+}
+
+/// 右键菜单弹出期间面板一定会 resign key，但这不是"用户点了别处"。
+/// 用一个进程内的计数把这一段隔开，菜单结束后再决定面板是留还是关。
+enum PanelInteraction {
+    private static var menuDepth = 0
+    static var isMenuOpen: Bool { menuDepth > 0 }
+
+    static func beginMenu() { menuDepth += 1 }
+
+    static func endMenu() {
+        menuDepth = max(0, menuDepth - 1)
+        if menuDepth == 0 {
+            NotificationCenter.default.post(name: .barToolsMenuDidClose, object: nil)
+        }
+    }
 }
 
 final class KeyablePanel: NSPanel {
@@ -38,6 +56,21 @@ final class PanelController: NSObject, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             self?.hide()
+        }
+
+        // 右键菜单关掉后：面板还开着就把 key 要回来（否则方向键、Esc 全失效），
+        // 应用已经切走了（比如点了"打开应用"）就跟随原来的失焦逻辑收起
+        NotificationCenter.default.addObserver(
+            forName: .barToolsMenuDidClose,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, let panel = self.panel, panel.isVisible else { return }
+            if NSApp.isActive {
+                panel.makeKey()
+            } else if !self.sticky, self.store.closeOnResign {
+                self.hide()
+            }
         }
 
         // 外接屏拔出 / 分辨率变化后，校验面板仍落在可见区内
@@ -112,11 +145,16 @@ final class PanelController: NSObject, NSWindowDelegate {
     func toggle(anchor: NSRect?) {
         let panel = ensurePanel()
         if panel.isVisible {
-            hide()
+            // 这次收起是用户主动点的图标：紧接着 App 会被激活，不能让 becomeActive 又把它拉回来
+            hide(userInitiated: true)
         } else {
             show(anchor: anchor)
         }
     }
+
+    /// 刚刚被用户主动收起：`applicationDidBecomeActive` 触发的 reveal 要在这段时间窗口内让路
+    private var suppressRevealUntil = Date.distantPast
+    var isRevealSuppressed: Bool { Date() < suppressRevealUntil }
 
     func show(anchor rawAnchor: NSRect?) {
         let panel = ensurePanel()
@@ -160,6 +198,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panelView?.showMode(.tidy)   // 单页面板：打开即是分区板
         store.scanMenuBarIfStale(1)  // 打开面板就要看到「此刻真实的菜单栏」，闸门压到 1s
         startMenuBarRefresh()
+        startOutsideClickWatch()
         NotificationCenter.default.post(name: .barToolsPanelWillShow, object: nil)
     }
 
@@ -188,10 +227,43 @@ final class PanelController: NSObject, NSWindowDelegate {
         panelView?.showMode(.tidy)
     }
 
-    func hide() {
-        btlog("panel.hide")
+    func hide(userInitiated: Bool = false) {
+        if userInitiated { suppressRevealUntil = Date().addingTimeInterval(0.6) }
+        btlog("panel.hide\(userInitiated ? " user=true" : "")")
         stopMenuBarRefresh()
+        stopOutsideClickWatch()
         panel?.orderOut(nil)
+    }
+
+    // MARK: - 点击面板外收起
+
+    /// 非激活面板拿不到稳定的 key 状态，靠 resignKey 判断"点了别处"会把面板误关；
+    /// 改成直接监听全局鼠标按下，落点不在面板里就收起
+    private var outsideClickMonitor: Any?
+
+    private func startOutsideClickWatch() {
+        stopOutsideClickWatch()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, let panel = self.panel, panel.isVisible,
+                  !self.sticky, self.store.closeOnResign else { return }
+            let point = NSEvent.mouseLocation
+            guard !panel.frame.contains(point) else { return }
+            if PanelInteraction.isMenuOpen { return }
+            // 点在菜单栏条带里的一律交给状态项自己处理：那里是「再点一下收起」的入口，
+            // 这里先 hide 会让按钮动作紧接着又 show 回来（日志里就是 hide + show 同一秒）
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+               point.y > screen.visibleFrame.maxY {
+                return
+            }
+            self.hide()
+        }
+    }
+
+    private func stopOutsideClickWatch() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
     }
 
     // MARK: - 面板可见期间的增量刷新
@@ -281,6 +353,13 @@ final class PanelController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
+        // 右键菜单自己也是窗口，弹出时面板必然失 key——那不是"点了别处"
+        guard !PanelInteraction.isMenuOpen else { return }
+        // 只处理"应用还在前台、焦点被自己的别的窗口拿走"这一种。
+        // 应用整个被切到后台时（LSUIElement + 非激活面板很常见）不该跟着藏面板：
+        // 系统经常在面板刚显示后把激活还给上一个 App，那样面板会显示不到一秒就自己消失。
+        // 后台时的"点别处关闭"交给 show() 里装的全局点击监听。
+        guard NSApp.isActive else { return }
         guard !sticky, store.closeOnResign else { return }
         hide()
     }

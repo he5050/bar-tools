@@ -13,6 +13,14 @@ final class SettingsController: NSWindowController {
     /// 快捷键改完后回调，由 AppDelegate 重新注册全局热键
     var onHotKeysChanged: (() -> Void)?
 
+    /// 热键注册失败、AppDelegate 把 Store 里的绑定退回上一次生效值时，
+    /// 让设置窗口里显示的组合也退回去（只改显示，不再触发 onChange）
+    func applyHotKeyBindings(open: KeyBinding, toggle: KeyBinding) {
+        openRecorder?.setBinding(open)
+        toggleRecorder?.setBinding(toggle)
+        clearConflict()
+    }
+
     init(store: Store) {
         self.store = store
         super.init(window: nil)
@@ -120,6 +128,7 @@ final class SettingsController: NSWindowController {
         let openRec = KeyRecorder(binding: store.openPanelBinding)
         openRecorder = openRec
         openRec.setAccessibilityLabel("打开面板快捷键")
+        openRec.onInvalid = { [weak self] message in self?.showConflict(message) }
         openRec.onChange = { [weak self] newBinding in
             guard let self else { return }
             if newBinding == self.store.toggleMenuBarBinding {
@@ -135,6 +144,7 @@ final class SettingsController: NSWindowController {
         let toggleRec = KeyRecorder(binding: store.toggleMenuBarBinding)
         toggleRecorder = toggleRec
         toggleRec.setAccessibilityLabel("收起展开菜单栏快捷键")
+        toggleRec.onInvalid = { [weak self] message in self?.showConflict(message) }
         toggleRec.onChange = { [weak self] newBinding in
             guard let self else { return }
             if newBinding == self.store.openPanelBinding {

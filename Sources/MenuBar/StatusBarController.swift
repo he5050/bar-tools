@@ -62,6 +62,10 @@ final class StatusBarController {
     }
 
     @objc private func handleClick() {
+        // 点击和"悬停展开"共用同一个图标：点完手指还停在图标上时，pending 的悬停计时器
+        // 会在 0.6s 后把刚关掉的面板又拉起来（日志里就是 hide 之后一秒 show）
+        hoverTimer?.invalidate()
+        hoverTimer = nil
         if NSApp.currentEvent?.type == .rightMouseUp {
             showContextMenu()
         } else {

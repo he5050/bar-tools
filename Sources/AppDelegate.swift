@@ -138,6 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastReveal = Date.distantPast
     private func revealPanel() {
         guard Date().timeIntervalSince(lastReveal) > 0.6 else { return }
+        // 用户刚点状态栏图标把面板收起来，这一次激活事件不该再把它弹回来
+        // （否则表现就是"点一下关了又自己出来"，日志里同一秒 hide + show）
+        if panel.isRevealSuppressed {
+            btlog("reveal suppressed")
+            return
+        }
         // 自己的窗口已经在前台（比如设置页）就不该再弹面板：
         // 打开设置会让 App 激活一次，早先这里会把刚收起来的面板又拉回来。
         // 注意要排除状态栏窗口：NSStatusBarWindow 一直 isVisible=true，AppKit 内部还
@@ -154,17 +160,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 上一次真正注册成功的绑定：新键被别的进程占用时要能退回去
+    private var appliedOpen: KeyBinding?
+    private var appliedToggle: KeyBinding?
+
     /// 按当前 Store 里保存的绑定注册两组全局热键；设置里改完快捷键后重新调用
     private func reregisterHotKeys(userInitiated: Bool = false) {
-        let statusOpen = hotKey.register(Store.shared.openPanelBinding) { [weak self] in
-            self?.panel.toggle(anchor: nil)
+        let openBinding = Store.shared.openPanelBinding
+        let toggleBinding = Store.shared.toggleMenuBarBinding
+        let statusOpen = registerOpen(openBinding)
+        let statusToggle = registerToggle(toggleBinding)
+        guard statusOpen == noErr, statusToggle == noErr else {
+            // 注册失败：设置里却已经显示新组合，等于"看着有、按了没反应"。
+            // 回滚到上一次生效的组合，并把界面上显示的值一起退回去
+            if let goodOpen = appliedOpen, let goodToggle = appliedToggle {
+                Store.shared.openPanelBinding = goodOpen
+                Store.shared.toggleMenuBarBinding = goodToggle
+                _ = registerOpen(goodOpen)
+                _ = registerToggle(goodToggle)
+                settings.applyHotKeyBindings(open: goodOpen, toggle: goodToggle)
+            }
+            btlog("hotkey register failed open=\(statusOpen) toggle=\(statusToggle) reverted=\(appliedOpen != nil)")
+            if userInitiated { Store.shared.showToast("该快捷键已被占用，请换一组") }
+            return
         }
-        let statusToggle = collapseKey.register(Store.shared.toggleMenuBarBinding) {
+        appliedOpen = openBinding
+        appliedToggle = toggleBinding
+    }
+
+    @discardableResult
+    private func registerOpen(_ binding: KeyBinding) -> OSStatus {
+        hotKey.register(binding) { [weak self] in
+            // 热键和点图标是同一个入口：也要贴在状态栏图标下方，别落到"上次位置"
+            self?.panel.toggle(anchor: self?.statusBar.anchorRect)
+        }
+    }
+
+    @discardableResult
+    private func registerToggle(_ binding: KeyBinding) -> OSStatus {
+        collapseKey.register(binding) {
             Store.shared.toggleMenuBar()
-        }
-        // 被其他进程占用时给出提示；启动阶段不打扰，只在用户主动改键后提示
-        if userInitiated, (statusOpen != noErr || statusToggle != noErr) {
-            Store.shared.showToast("该快捷键已被占用，请换一组")
         }
     }
 
