@@ -210,6 +210,8 @@ final class Store: ObservableObject {
             self.lastRunningApps = now
             btlog("app life +\(appeared.count) -\(gone.count) \(appeared.union(gone).sorted().prefix(3).joined(separator: ","))")
             self.runningAppRevision += 1
+            // 顺手刷一次"已安装 App"清单：刚装好的 App 要进白名单，否则它的图标会被系统拒掉
+            self.syncHiderSoon()
             // 新起的 App 要过一会儿才把 NSStatusItem 挂到菜单栏上（实测 1~4s 都有），
             // 所以按 0.7/2/4s 补扫几次；退出的用进程判断，扫一次就够
             self.scanMenuBarLater(appeared.isEmpty ? [0.2] : [0.7, 2.0, 4.0])
@@ -220,6 +222,19 @@ final class Store: ObservableObject {
 
     /// 运行中的 App 有增减就自增：上段（已收进面板的图标）要靠它判断哪一格该收起来
     @Published private(set) var runningAppRevision = 0
+
+    private var hiderSyncWork: DispatchWorkItem?
+
+    /// 合并短时间内的多次启停后重算一次隐藏白名单（落启动瞬间常有好几个 helper 一起起）
+    private func syncHiderSoon(after delay: TimeInterval = 0.4) {
+        hiderSyncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.hiderSyncWork = nil
+            MenuBarHider.shared.syncRunningApps()
+        }
+        hiderSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
 
     /// 结果真的变了才自增：面板靠它决定要不要回到密集扫描
     private(set) var menuBarRevision = 0

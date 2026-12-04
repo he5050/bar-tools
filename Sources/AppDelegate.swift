@@ -139,8 +139,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func revealPanel() {
         guard Date().timeIntervalSince(lastReveal) > 0.6 else { return }
         // 自己的窗口已经在前台（比如设置页）就不该再弹面板：
-        // 打开设置会让 App 激活一次，早先这里会把刚收起来的面板又拉回来
-        guard !NSApp.windows.contains(where: { $0.isVisible }) else { return }
+        // 打开设置会让 App 激活一次，早先这里会把刚收起来的面板又拉回来。
+        // 注意要排除状态栏窗口：NSStatusBarWindow 一直 isVisible=true，AppKit 内部还
+        // 不止一个（实测同进程 5 个），用它判断"有没有窗口挡着"会让双击图标永远不弹面板
+        let blocked = NSApp.windows.contains { window in
+            guard window.isVisible, window !== panel.window else { return false }
+            return NSStringFromClass(type(of: window)) != "NSStatusBarWindow"
+        }
+        btlog("reveal blocked=\(blocked)")
+        guard !blocked else { return }
         lastReveal = Date()
         if panel.isVisible == false {
             panel.show(anchor: statusBar.anchorRect)

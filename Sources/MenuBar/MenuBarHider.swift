@@ -57,19 +57,65 @@ final class MenuBarHider {
         configurationClass = cfg
         assertionClass = asr
         isAvailable = true
-        observeWorkspace()
+        // 同步建好清单（实测 ~60ms / 140 个 App）：第一次断言就得用全量名单，
+        // 否则这期间启动的 App 状态项会被系统拒掉，之后补不回来
+        installedBundleIDs = Self.scanInstalledApps()
+        lastInventoryRefresh = Date()
     }
 
-    /// 应用启动/退出时重算白名单，让新启动的 App 也遵守当前设置
-    private func observeWorkspace() {
-        let center = NotificationCenter.default
-        for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didTerminateApplicationNotification] {
-            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.isCollapsed else { return }
-                self.rebuildAssertion()
+    // MARK: - 名单来源
+
+    /// 已安装 App 的 bundle id 全集。
+    /// 白名单必须在 App 启动、创建状态项之前就包含它：状态项一旦在"未放行"状态下创建，
+    /// 之后再把 bundle id 加进名单也不会补画（实测窗口停在 (0,0,w,0)），面板也就永远扫不到。
+    /// 所以名单不能只取"当前正在运行的 App"，得取"所有可能启动的 App"。
+    private var installedBundleIDs: Set<String> = []
+    private var lastInventoryRefresh = Date.distantPast
+    private let inventoryQueue = DispatchQueue(label: "bartools.hider.inventory", qos: .utility)
+
+    private static func scanInstalledApps() -> Set<String> {
+        let fm = FileManager.default
+        let roots = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Library/CoreServices/Applications",
+            NSHomeDirectory() + "/Applications"
+        ]
+        var ids = Set<String>()
+        for root in roots {
+            guard let walker = fm.enumerator(
+                at: URL(fileURLWithPath: root),
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let url as URL in walker where url.pathExtension == "app" {
+                if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
             }
         }
+        return ids
+    }
+
+    private func refreshInventory(force: Bool = false) {
+        // 磁盘清单变化很慢，启动一批 App 时不必每次都重扫
+        guard force || Date().timeIntervalSince(lastInventoryRefresh) > 60 else { return }
+        lastInventoryRefresh = Date()
+        inventoryQueue.async { [weak self] in
+            let ids = Self.scanInstalledApps()
+            DispatchQueue.main.async {
+                guard let self, ids != self.installedBundleIDs else { return }
+                self.installedBundleIDs = ids
+                btlog("hider inventory \(ids.count) apps")
+                // 新装了 App：立刻把它并进现有名单，别等下次用户点选
+                if self.isCollapsed { self.rebuildAssertion() }
+            }
+        }
+    }
+
+    /// 运行集合变了就刷一次磁盘清单（新装/卸载后名单要跟着变，变了会重算断言）。
+    /// 由 Store 的运行集合轮询驱动（NSWorkspace 启停通知在本机收不到，别指望它）。
+    func syncRunningApps() {
+        guard isAvailable else { return }
+        refreshInventory()
     }
 
     // MARK: - 收起 / 展开
@@ -125,7 +171,9 @@ final class MenuBarHider {
         assertion = nil
     }
 
-    /// 白名单 = 未被隐藏的系统项 + 当前运行且不在隐藏名单里的 App + 自己
+    /// 白名单 = 未被隐藏的系统项 + 所有已安装 / 正在运行的 App（去掉隐藏名单）+ 自己。
+    /// 关键：已安装这一层必须带上。只给"正在运行"的话，之后启动的 App 状态项一创建就被
+    /// 系统拒掉，面板里永远不出现（再放宽名单也不会补画）。
     private func makeConfiguration() -> AnyObject? {
         guard let cls = configurationClass else { return nil }
         // 0...255 必须整段放行：只放行「目录里那 5 个」会把蓝牙、屏幕镜像之类一并藏掉。
@@ -134,13 +182,12 @@ final class MenuBarHider {
             .filter { !hiddenSystemItems.contains($0) && !MenuBarExtras.indices.contains($0) }
             .map { NSNumber(value: $0) }
 
-        var bundles: [NSString] = NSWorkspace.shared.runningApplications
-            .compactMap { $0.bundleIdentifier }
-            .filter { !hiddenBundleIDs.contains($0) }
-            .map { $0 as NSString }
-        if let own = Bundle.main.bundleIdentifier, !bundles.contains(own as NSString) {
-            bundles.append(own as NSString)
-        }
+        var allowed = installedBundleIDs
+        allowed.formUnion(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        allowed.subtract(hiddenBundleIDs)
+        if let own = Bundle.main.bundleIdentifier { allowed.insert(own) }
+
+        let bundles: [NSString] = allowed.sorted().map { $0 as NSString }
 
         let alloced = send0(cls, NSSelectorFromString("alloc"))
         return send2(alloced,

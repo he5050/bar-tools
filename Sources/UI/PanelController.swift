@@ -104,6 +104,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
+    /// 供 AppDelegate 判断"面板自己是不是已经开着"，避免把自己的窗口当成别人挡路
+    var window: NSWindow? { panel }
 
     // MARK: - Show / hide
 
