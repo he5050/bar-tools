@@ -265,7 +265,12 @@ final class MenuBarBoard: NSView {
     /// 按用户拖动过的顺序排，没排过的接在原顺序后面
     private func sorted(_ items: [Item]) -> [Item] {
         guard !store.boardOrder.isEmpty else { return items }
-        let ranks = Dictionary(uniqueKeysWithValues: store.boardOrder.enumerated().map { ($1, $0) })
+        // 必须容忍重复 id：导入备份/历史数据里出现两条同 id 时，
+        // Dictionary(uniqueKeysWithValues:) 会直接 fatal error 把常驻进程干掉
+        let ranks = Dictionary(
+            store.boardOrder.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return items.enumerated().sorted { a, b in
             let ra = ranks[a.element.id] ?? Int.max
             let rb = ranks[b.element.id] ?? Int.max

@@ -42,8 +42,13 @@ final class Store: ObservableObject {
     @Published var hiddenSystemItems: Set<Int> = []
     /// 菜单栏是否处于"收起"状态
     @Published var menuBarCollapsed = false
-    /// 分区板里的自定义顺序（"app:bundleID" / "sys:index"），拖动排序后持久化
-    @Published var boardOrder: [String] = UserDefaults.standard.stringArray(forKey: "boardOrder") ?? []
+    /// 分区板里的自定义顺序（"app:bundleID" / "sys:index"），拖动排序后持久化。
+    /// 读的时候就去重：偏好域可能被手改或从别处同步过来，带重复 id 会让排序逻辑出错
+    @Published var boardOrder: [String] = {
+        let raw = UserDefaults.standard.stringArray(forKey: "boardOrder") ?? []
+        var seen = Set<String>()
+        return raw.filter { seen.insert($0).inserted }
+    }()
     /// 搜索过滤开关，默认关闭：不给搜索框留常驻空间，面板优先紧凑
     @Published var searchEnabled: Bool = UserDefaults.standard.object(forKey: "searchEnabled") as? Bool ?? false {
         didSet { UserDefaults.standard.set(searchEnabled, forKey: "searchEnabled") }
@@ -125,7 +130,10 @@ final class Store: ObservableObject {
     }
 
     private func enableLaunchAtLogin() {
-        let appPath = "/Applications/BarTools.app/Contents/MacOS/BarTools"
+        // 用当前进程的真实路径：写死 /Applications 的话，从 build/ 或 ~/Applications 启动时
+        // 勾上"开机自启"，重启后 launchd 找不到可执行文件
+        let appPath = Bundle.main.executableURL?.path
+            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/BarTools").path
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -323,6 +331,14 @@ final class Store: ObservableObject {
         MenuBarHider.shared.onStateChange = { [weak self] in
             self?.menuBarCollapsed = MenuBarHider.shared.isCollapsed
         }
+        // 断言激活失败：菜单栏已回滚到上一次生效的集合，面板数据跟着退回去，别留"隐藏 N 却都在"
+        MenuBarHider.shared.onAssertionFailure = { [weak self] in
+            guard let self else { return }
+            self.hiddenApps = MenuBarHider.shared.appliedApps
+            self.hiddenSystemItems = MenuBarHider.shared.appliedSystemItems
+            self.persistHidden()
+            self.showToast("菜单栏隐藏失败，已还原到上一次生效的状态")
+        }
         guard let data = try? Data(contentsOf: hiddenURL) else { return }
         let decoder = JSONDecoder()
         if let state = try? decoder.decode(HiddenState.self, from: data) {
@@ -338,10 +354,13 @@ final class Store: ObservableObject {
         applyHider()
     }
 
-    /// 启动对齐：偏好域项的现状优先，面板状态向系统看齐（只改本地状态，不写偏好）
+    /// 启动对齐 + 每轮扫描对齐：偏好域项的现状优先，面板状态向系统看齐（只改本地状态，不写偏好）。
+    /// 用户在系统设置里改了输入法/聚焦的显示状态，面板要跟；正在下发的写入（pending）期间跳过，
+    /// 免得把还没落盘的目标状态又读成旧值、来回改。
     private func reconcilePreferenceItems() {
         var changed = false
         for extra in MenuBarExtras.all {
+            guard !MenuBarExtras.hasPending(extra.index) else { continue }
             let actualHidden = MenuBarExtras.isHidden(extra)
             let knownHidden = hiddenSystemItems.contains(extra.index)
             guard actualHidden != knownHidden else { continue }
@@ -595,17 +614,37 @@ final class Store: ObservableObject {
         menuBarScanInFlight = true
         lastMenuBarScan = Date()
         refreshAXTrust()
+        // 上一轮的结果要在主线程取，后台扫描拿它做"定向补扫"的对照
+        let previous = menuBarItems
         DispatchQueue.global(qos: .userInitiated).async {
             let started = Date()
-            let items = StatusItemScanner.scan()
+            var items = StatusItemScanner.scan()
+            // 整轮扫描不经意就会漏 1~3 个图标（实测 items 在 11~15 之间跳）。
+            // 对"上一轮有、这一轮没扫到、进程还在"的条目先定向重扫一次，
+            // 命中就补回来，避免格子闪一下又冒出来
+            let scannedPIDs = Set(items.map(\.pid))
+            let missingPIDs = Set(previous.map(\.pid))
+                .subtracting(scannedPIDs)
+                .filter { NSRunningApplication(processIdentifier: $0) != nil }
+                .prefix(6)
+            if !missingPIDs.isEmpty {
+                for pid in missingPIDs {
+                    items.append(contentsOf: StatusItemScanner.scan(pid: pid))
+                }
+                items.sort { $0.frame.minX < $1.frame.minX }
+            }
             // 已被 AX 枚举到的 App 直接从"无 AX 图标"候选里排除，避免同一枚图标列两遍
             let axBundleIDs = Set(items.compactMap {
                 NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier
             })
-            let noAX = StatusItemProbe.bundleIDsWithStatusItemPref(excluding: axBundleIDs)
+            let noAX = StatusItemProbe.isEnabled
+                ? StatusItemProbe.bundleIDsWithStatusItemPref(excluding: axBundleIDs)
+                : []
             btlog("menuBar scan \(Int(Date().timeIntervalSince(started) * 1000))ms items=\(items.count) noAX=\(noAX.count)")
             DispatchQueue.main.async {
                 self.menuBarScanInFlight = false
+                // 输入法/聚焦这类走偏好域的项以系统为准：用户在系统设置里改过，面板要跟上
+                self.reconcilePreferenceItems()
                 // 内容没变就不广播，避免下游无条件重建视图
                 let merged = self.mergeWithGrace(items)
                 if self.menuBarItems != merged {
@@ -624,11 +663,11 @@ final class Store: ObservableObject {
         }
     }
 
-    /// 连续几轮扫不到的旧条目按轮淘汰：一次 AX 扫描经常漏掉两三个图标（实测 items 在
-    /// 11~15 之间跳），容错给到 6 轮（约 15s）。App 真退出时靠"进程不在"立刻下架，
-    /// 这条宽限只兜「App 还活着但撤了菜单栏图标」，晚十几秒消失不会误事
+    /// 连续几轮扫不到的旧条目按轮淘汰。整轮扫描偶发漏图标已经由 `StatusItemScanner.scan(pid:)`
+    /// 定向补过一次，这里只剩「App 还活着但确实撤了图标」的情况，容忍 2 轮就够：
+    /// 面板开着约 5s 内消失，不必再等 6 轮（15s）
     private var itemMissTicks: [String: Int] = [:]
-    private static let missTolerance = 6
+    private static let missTolerance = 2
 
     private func mergeWithGrace(_ scanned: [MenuBarItemInfo]) -> [MenuBarItemInfo] {
         let scannedIDs = Set(scanned.map(\.id))
@@ -747,7 +786,13 @@ final class Store: ObservableObject {
             if let v = prefs["closeOnResign"] as? Bool { closeOnResign = v }
             if let v = prefs["rememberPanelFrame"] as? Bool { rememberPanelFrame = v }
             if let v = prefs["searchEnabled"] as? Bool { searchEnabled = v }
-            if let order = prefs["boardOrder"] as? [String] { boardOrder = order; saveBoardOrder(order) }
+            if let order = prefs["boardOrder"] as? [String] {
+                // 去重：重复 id 会让面板排序时的字典初始化直接崩溃（外部编辑/合并过的备份很容易带重复）
+                var seen = Set<String>()
+                let clean = order.filter { seen.insert($0).inserted }
+                boardOrder = clean
+                saveBoardOrder(clean)
+            }
             if let b = prefs["openPanelKey"] as? [String: Int] {
                 openPanelBinding = KeyBinding(keyCode: UInt32(b["keyCode"] ?? 0), modifiers: UInt32(b["modifiers"] ?? 0))
             }

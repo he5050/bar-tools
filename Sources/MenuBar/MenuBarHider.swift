@@ -131,6 +131,12 @@ final class MenuBarHider {
         return isCollapsed
     }
 
+    /// 上一次真正生效（激活成功）的隐藏集合：断言激活失败时按它回滚，面板不至于和菜单栏对不上
+    private(set) var appliedApps: Set<String> = []
+    private(set) var appliedSystemItems: Set<Int> = []
+    /// 激活失败后回调：Store 用它把 hiddenApps / hiddenSystemItems 退回 applied 并提示
+    var onAssertionFailure: (() -> Void)?
+
     func expand() {
         if let assertion {
             sendV0(assertion, NSSelectorFromString("invalidate"))
@@ -153,11 +159,20 @@ final class MenuBarHider {
         isCollapsed = true
 
         let handler: @convention(block) (AnyObject?) -> Void = { [weak self] error in
-            guard let self, error != nil else { return }
-            // 激活失败：撤销并降级，避免系统处于半隐藏状态
+            guard let self else { return }
             DispatchQueue.main.async {
+                if error == nil {
+                    self.appliedApps = self.hiddenBundleIDs
+                    self.appliedSystemItems = self.hiddenSystemItems
+                    return
+                }
+                // 激活失败：撤销并回滚到上一次生效的集合，避免系统处于半隐藏状态、
+                // 面板却还写着"隐藏 N"
+                self.hiddenBundleIDs = self.appliedApps
+                self.hiddenSystemItems = self.appliedSystemItems
                 self.expand()
-                NSLog("BarTools: 隐藏断言激活失败，已降级")
+                self.onAssertionFailure?()
+                NSLog("BarTools: 隐藏断言激活失败，已回滚")
             }
         }
         sendV2(fresh, NSSelectorFromString("activateWithConfiguration:completionHandler:"),

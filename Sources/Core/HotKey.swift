@@ -28,21 +28,84 @@ struct KeyBinding: Codable, Equatable {
     }
 }
 
-private func hotKeyCallback(
+/// 全进程唯一的碳热键分发器。
+///
+/// 之前每组快捷键各自 `InstallEventHandler`，`EventHotKeyID` 又都写成
+/// `(0x42544944, 1)`：同一个应用目标上的多个 handler 只有一个能拿到事件，
+/// 结果 ⌃⌥B 实际执行的是后注册的「收起/展开菜单栏」。现在只装一个 handler，
+/// 按事件里的 id 分发，每个 manager 拿一个自增 id。
+final class HotKeyDispatcher {
+    static let shared = HotKeyDispatcher()
+
+    private var handlerRef: EventHandlerRef?
+    private var targets: [UInt32: HotKeyManager] = [:]
+    private var nextID: UInt32 = 1
+
+    private init() {}
+
+    func allocateID() -> UInt32 {
+        defer { nextID += 1 }
+        return nextID
+    }
+
+    func attach(_ manager: HotKeyManager, id: UInt32) {
+        installIfNeeded()
+        targets[id] = manager
+    }
+
+    func detach(id: UInt32) {
+        targets[id] = nil
+    }
+
+    fileprivate func dispatch(id: UInt32) {
+        targets[id]?.fire()
+    }
+
+    private func installIfNeeded() {
+        guard handlerRef == nil else { return }
+        var spec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            hotKeyHandler,
+            1,
+            &spec,
+            nil,
+            &handlerRef
+        )
+    }
+}
+
+/// 只认事件自带的 hot key id，不再"收到任意热键就执行自己"
+private func hotKeyHandler(
     _ nextHandler: EventHandlerCallRef?,
     _ event: EventRef?,
     _ userData: UnsafeMutableRawPointer?
 ) -> OSStatus {
-    guard let userData else { return OSStatus(eventNotHandledErr) }
-    let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-    btlog("hotkey fired")
-    DispatchQueue.main.async { manager.fire() }
+    guard let event else { return OSStatus(eventNotHandledErr) }
+    var hotKeyID = EventHotKeyID()
+    let status = GetEventParameter(
+        event,
+        EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID),
+        nil,
+        MemoryLayout<EventHotKeyID>.size,
+        nil,
+        &hotKeyID
+    )
+    guard status == noErr else { return OSStatus(eventNotHandledErr) }
+    btlog("hotkey fired id=\(hotKeyID.id)")
+    DispatchQueue.main.async {
+        HotKeyDispatcher.shared.dispatch(id: hotKeyID.id)
+    }
     return noErr
 }
 
 final class HotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
-    private var handlerRef: EventHandlerRef?
+    private var registrationID: UInt32 = 0
     private var action: (() -> Void)?
 
     fileprivate func fire() {
@@ -50,26 +113,17 @@ final class HotKeyManager {
     }
 
     /// 注册热键。返回 RegisterEventHotKey 的状态码：
-    /// `noErr` 成功；`eventHotKeyExistsErr` 表示已被其他进程（或本应用另一组）占用。
+    /// `noErr` 成功；`eventHotKeyExistsErr` 表示已被其他进程占用。
     @discardableResult
     func register(_ binding: KeyBinding, action: @escaping () -> Void) -> OSStatus {
         unregister()
         self.action = action
 
-        var spec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            hotKeyCallback,
-            1,
-            &spec,
-            Unmanaged.passUnretained(self).toOpaque(),
-            &handlerRef
-        )
+        let id = HotKeyDispatcher.shared.allocateID()
+        registrationID = id
+        HotKeyDispatcher.shared.attach(self, id: id)
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x42544944), id: 1)
+        let hotKeyID = EventHotKeyID(signature: OSType(0x42544944), id: id)
         let status = RegisterEventHotKey(
             binding.keyCode,
             binding.modifiers,
@@ -78,7 +132,12 @@ final class HotKeyManager {
             0,
             &hotKeyRef
         )
-        btlog("register key=\(binding.keyCode) mod=\(binding.modifiers) status=\(status)")
+        if status != noErr {
+            HotKeyDispatcher.shared.detach(id: id)
+            hotKeyRef = nil
+            registrationID = 0
+        }
+        btlog("register key=\(binding.keyCode) mod=\(binding.modifiers) id=\(id) status=\(status)")
         return status
     }
 
@@ -87,9 +146,9 @@ final class HotKeyManager {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
         }
-        if let handlerRef {
-            RemoveEventHandler(handlerRef)
-            self.handlerRef = nil
+        if registrationID != 0 {
+            HotKeyDispatcher.shared.detach(id: registrationID)
+            registrationID = 0
         }
     }
 

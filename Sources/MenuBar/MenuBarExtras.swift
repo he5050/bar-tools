@@ -44,6 +44,24 @@ enum MenuBarExtras {
     private static let queue = DispatchQueue(label: "bartools.menubarextras", qos: .userInitiated)
     /// 已下发但可能还没落盘的目标状态：用于连点时的去重，避免每次读 cfprefsd 缓存
     private static var pending: [Int: Bool] = [:]
+    private static let pendingLock = NSLock()
+
+    private static func pendingValue(_ index: Int) -> Bool? {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return pending[index]
+    }
+
+    private static func setPending(_ index: Int, _ value: Bool?) {
+        pendingLock.lock()
+        pending[index] = value
+        pendingLock.unlock()
+    }
+
+    /// 该条目是否有一个还没落盘的写入：外部状态对齐要跳过它，否则会读到旧值
+    static func hasPending(_ index: Int) -> Bool {
+        pendingValue(index) != nil
+    }
 
     /// 让每个条目的系统开关与面板状态对齐；只对真正需要变化的条目动手。
     /// 子进程一律丢到后台队列：`Process.waitUntilExit` 在主线程会卡住首帧（实测 20–60ms）。
@@ -52,9 +70,9 @@ enum MenuBarExtras {
         var agents = Set<String>()
         for extra in all {
             let want = hidden.contains(extra.index)
-            let current = pending[extra.index] ?? isHidden(extra)
+            let current = pendingValue(extra.index) ?? isHidden(extra)
             guard current != want else { continue }
-            pending[extra.index] = want
+            setPending(extra.index, want)
             writes.append((extra, want))
             agents.formUnion(extra.agents)
         }
@@ -63,6 +81,12 @@ enum MenuBarExtras {
             for (extra, want) in writes { write(extra, hidden: want) }
             // 同一轮里多个条目共用 agent 时只重启一次
             for bundle in agents { restart(bundle) }
+            // 落盘 + agent 重启之后再释放 pending，期间的对齐逻辑会跳过这一项
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                for (extra, want) in writes where pendingValue(extra.index) == want {
+                    setPending(extra.index, nil)
+                }
+            }
         }
     }
 

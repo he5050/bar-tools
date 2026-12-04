@@ -18,29 +18,57 @@ enum StatusItemScanner {
     private static var knownFailures: Set<Int32> = []
     private static let failuresLock = NSLock()
 
+    /// 连续多少轮扫不到图标的进程（按 pid）：Finder、Chrome 这类常驻但没有菜单栏图标的
+    /// 进程占大多数，稳定态下没必要每轮都花 AX 往返。连续 3 轮为空后降到每 4 轮扫一次，
+    /// 一旦扫到图标（或进程重启换了 pid）立刻恢复每轮扫。
+    private static var emptyStreak: [Int32: Int] = [:]
+    private static let streakLock = NSLock()
+    private static var scanRound = 0
+
     /// 通过辅助功能枚举当前菜单栏上的第三方图标及其屏幕位置
     static func scan() -> [MenuBarItemInfo] {
         let myPID = ProcessInfo.processInfo.processIdentifier
+        streakLock.lock()
+        scanRound += 1
+        let round = scanRound
+        let streaks = emptyStreak
+        streakLock.unlock()
+
         let candidates = NSWorkspace.shared.runningApplications.filter { running in
             let pid = running.processIdentifier
             // 只扫普通/GUI 进程，避免 helper、渲染进程把扫描拖死
             guard pid > 0, pid != myPID, running.activationPolicy != .prohibited else { return false }
-            return !systemOwnerBundleIDs.contains(running.bundleIdentifier ?? "")
+            guard !systemOwnerBundleIDs.contains(running.bundleIdentifier ?? "") else { return false }
+            // 已知没有图标的老面孔：每 4 轮才复查一次
+            if let streak = streaks[pid], streak >= 3, round % 4 != 0 { return false }
+            return true
         }
 
         // 每个 App 的 AX 查询互不相关，并发跑：20 个 App 从串行数秒压到几百毫秒
         var items: [MenuBarItemInfo] = []
         var failed: [NSRunningApplication] = []
+        var emptyPIDs: [Int32] = []
+        var foundPIDs: [Int32] = []
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: candidates.count) { index in
             let running = candidates[index]
             let result = scanApp(running, timeout: 0.25, attempts: 1)
             lock.lock()
             items.append(contentsOf: result.items)
+            if result.items.isEmpty && !result.failed { emptyPIDs.append(running.processIdentifier) }
+            if !result.items.isEmpty { foundPIDs.append(running.processIdentifier) }
             // 只把"没有 Dock 图标、很可能是菜单栏 App"的失败项留到第二轮重试
             if result.failed, running.activationPolicy == .accessory { failed.append(running) }
             lock.unlock()
         }
+
+        // 记账：连空轮数 +1；扫到图标的清零。进程退出的 pid 一并清掉，避免表无限增长
+        streakLock.lock()
+        for pid in foundPIDs { emptyStreak[pid] = 0 }
+        for pid in emptyPIDs { emptyStreak[pid, default: 0] += 1 }
+        let alive = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+        emptyStreak = emptyStreak.filter { alive.contains($0.key) }
+        streakLock.unlock()
 
         // 第二轮：只补扫「第一次露面的」失败项。刚启动 / 正忙的 App 会返回
         // kAXErrorCannotComplete(-25212)，一次失败就丢弃会让新加的菜单栏图标整条扫不到；
@@ -54,7 +82,7 @@ enum StatusItemScanner {
                 .map { $0 }
             knownFailures.formUnion(failed.map(\.processIdentifier))
             // 进程退出的旧 pid 要清掉，否则同一 App 重启后拿不到补扫机会
-            knownFailures.formIntersection(Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier)))
+            knownFailures.formIntersection(alive)
             return fresh
         }()
         if !freshFailures.isEmpty {
@@ -67,6 +95,14 @@ enum StatusItemScanner {
         }
 
         return items.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
+    /// 定向重扫单个进程：列表里某个图标这一轮没扫到时，先问它本人一次再决定删不删。
+    /// 整轮扫描漏 2~3 个图标是常态（实测 items 会在 11~15 之间跳），只靠轮数容忍
+    /// 会让格子闪、或者残留十几秒。
+    static func scan(pid: Int32) -> [MenuBarItemInfo] {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return [] }
+        return scanApp(app, timeout: 0.5, attempts: 2).items
     }
 
     /// 单个 App 的枚举；返回图标列表 + 是否 AX 查询失败

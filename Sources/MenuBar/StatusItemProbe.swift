@@ -11,6 +11,14 @@ import AppKit
 enum StatusItemProbe {
     private static let positionPrefix = "NSStatusItem Preferred Position"
 
+    /// 默认关闭：偏好域里的位置键在状态项被移除后不会跟着删除（腾讯柠檬、豆包浏览器都是这么
+    /// 留下的残影），而 AX 又区分不了"没有状态项"和"查询超时"，于是面板会多出点不动的空格子，
+    /// 只能靠 knownNoise 手工打补丁。实测当前机器上探测到的候选不是已隐藏的 App 就是这类残影，
+    /// 真正的收益接近零，所以默认不启用；确实遇到 AX 完全枚举不到的 App 时再打开这个开关。
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: "probeInvisibleStatusItems") as? Bool ?? false
+    }
+
     /// 实测没有菜单栏图标、只是在偏好域里留了位置键的进程（人工校准，不是猜测）
     /// 出现新的误报就在这里补一条——代价是面板多出一个空条目，不会影响菜单栏
     private static let knownNoise: Set<String> = [
