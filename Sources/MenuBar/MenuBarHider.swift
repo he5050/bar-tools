@@ -71,6 +71,8 @@ final class MenuBarHider {
     /// 所以名单不能只取"当前正在运行的 App"，得取"所有可能启动的 App"。
     private var installedBundleIDs: Set<String> = []
     private var lastInventoryRefresh = Date.distantPast
+    /// 绕过节流的强制刷新也要限频：一次启动会连着起好几个 helper
+    private var lastForcedInventory = Date.distantPast
     private let inventoryQueue = DispatchQueue(label: "bartools.hider.inventory", qos: .utility)
 
     private static func scanInstalledApps() -> Set<String> {
@@ -115,7 +117,15 @@ final class MenuBarHider {
     /// 由 Store 的运行集合轮询驱动（NSWorkspace 启停通知在本机收不到，别指望它）。
     func syncRunningApps() {
         guard isAvailable else { return }
-        refreshInventory()
+        // 白名单必须在这个 App 创建状态项之前就包含它，否则图标会被系统压成 0 高、事后补名单也不补画。
+        // "运行中但清单里没有"就是清单过期的信号（典型：装完立刻启动，正好撞上 60s 节流），
+        // 这时必须绕过节流重扫。系统自带 helper 不在四个安装目录里，排除掉免得每次启动都扫盘。
+        let unknown = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+            .subtracting(installedBundleIDs)
+            .filter { !$0.hasPrefix("com.apple.") }
+        let force = !unknown.isEmpty && Date().timeIntervalSince(lastForcedInventory) > 5
+        if force { lastForcedInventory = Date() }
+        refreshInventory(force: force)
     }
 
     // MARK: - 收起 / 展开

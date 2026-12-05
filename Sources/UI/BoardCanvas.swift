@@ -200,8 +200,16 @@ final class BoardCanvas: NSView {
             let element = SlotAXElement()
             element.setAccessibilityFrame(self.window?.convertToScreen(self.convert(slot.rect, to: nil as NSView?)) ?? slot.rect)
             element.setAccessibilityLabel(slot.item.badge.map { "\(slot.item.name)，\($0) 条未读" } ?? slot.item.name)
-            element.setAccessibilityValue(slot.item.hidden ? "已收进面板" : "仍在菜单栏")
-            element.setAccessibilityHelp("点按打开应用；拖动可在已收纳与菜单栏之间搬移")
+            let state: String
+            if slot.item.hidden && slot.item.inactive {
+                state = "已收进面板，应用未运行"
+            } else {
+                state = slot.item.hidden ? "已收进面板" : "仍在菜单栏"
+            }
+            element.setAccessibilityValue(state)
+            element.setAccessibilityHelp(slot.item.inactive
+                ? "点按从隐藏名单移除；应用没在运行，没有可搬移的图标"
+                : "点按打开应用；拖动可在已收纳与菜单栏之间搬移")
             element.onPress = { [weak self] in self?.onActivate?(slot.item) }
             element.onMove = { [weak self] in self?.onToggle?(slot.item) }
             return element
@@ -268,7 +276,8 @@ final class BoardCanvas: NSView {
             // 被拖动的条目本体不重绘，只由跟随鼠标的幽灵呈现，避免本体 + 幽灵重影闪烁
             if slot.item.id == dragItem?.id { continue }
             let rect = animator.rect(for: slot.item.id) ?? slot.rect
-            let alpha = animator.alpha(for: slot.item.id)
+            // 未运行的隐藏项：压暗一档，和"点开就能用"的格子区分开
+            let alpha = animator.alpha(for: slot.item.id) * (slot.item.inactive ? 0.45 : 1)
             let scale = animator.scale(for: slot.item.id)
             drawCell(slot, rect: rect, alpha: alpha, scale: scale)
         }
@@ -313,9 +322,11 @@ final class BoardCanvas: NSView {
         (text as NSString).draw(at: NSPoint(x: x, y: max(band.minY, y)), withAttributes: attrs)
     }
 
-    /// 选中环只属于键盘操作：鼠标点完、面板失去焦点、切到别的控件时都不该留一个框
+    /// 选中环只属于键盘操作：鼠标点完、面板失去焦点时都不该留一个框。
+    /// 不再要求 firstResponder 是自己：搜索框默认拿焦点，方向键由面板转发进来，
+    /// 要求 isFirstResponder 会让选中环永远画不出来（方向键看起来"没反应"）
     private var showsSelectionRing: Bool {
-        window?.isKeyWindow == true && window?.firstResponder === self
+        window?.isKeyWindow == true
     }
 
     private func drawCell(_ slot: Slot, rect: NSRect, alpha: CGFloat, scale: CGFloat) {
@@ -425,15 +436,27 @@ final class BoardCanvas: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if !handleNavigationKey(event) { super.keyDown(with: event) }
+    }
+
+    /// 方向键 / 回车。抽成公开方法是因为面板默认把焦点放在搜索框，
+    /// 键盘事件由 PanelController 转发过来，而不是走 firstResponder 链
+    @discardableResult
+    func handleNavigationKey(_ event: NSEvent) -> Bool {
         let cols = columns(forWidth: bounds.width)
         switch event.keyCode {
         case 123: moveSelection(colDelta: -1, rowDelta: 0, cols: cols)  // ←
         case 124: moveSelection(colDelta: 1, rowDelta: 0, cols: cols)   // →
-        case 125: moveSelection(colDelta: 0, rowDelta: 1, cols: cols)  // ↓
-        case 126: moveSelection(colDelta: 0, rowDelta: -1, cols: cols) // ↑
-        case 36, 49: activateSelected()                                // Enter / Space
-        default: super.keyDown(with: event)
+        case 125: moveSelection(colDelta: 0, rowDelta: 1, cols: cols)   // ↓
+        case 126: moveSelection(colDelta: 0, rowDelta: -1, cols: cols)  // ↑
+        case 36, 49:                                                    // Enter / Space
+            // 还没选中任何格子时，回车先落到第一格，避免"按了没反应"
+            if selectedID == nil { moveSelection(colDelta: 0, rowDelta: 0, cols: cols) }
+            activateSelected()
+        default:
+            return false
         }
+        return true
     }
 
     private func moveSelection(colDelta: Int, rowDelta: Int, cols: Int) {
@@ -579,7 +602,8 @@ final class BoardCanvas: NSView {
 
         // 搬移已有主入口（拖动），右键只留低频、不可替代的项
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "打开应用", action: #selector(contextOpen), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: slot.item.inactive ? "从隐藏名单移除" : "打开应用",
+                                action: #selector(contextOpen), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "忽略此 App", action: #selector(contextIgnore), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "在访达中显示", action: #selector(contextReveal), keyEquivalent: ""))

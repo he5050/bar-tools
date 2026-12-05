@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// 设置窗口：把散落在右键菜单里的配置收拢到一页（`⌘,` 打开）
 final class SettingsController: NSWindowController {
@@ -9,6 +10,10 @@ final class SettingsController: NSWindowController {
     private var toggleRecorder: KeyRecorder?
     private var conflictLabel: NSTextField?
     private var importLabel: NSTextField?
+    private var ignoredAppPicker: NSPopUpButton?
+    private var restoreIgnoredAppButton: NSButton?
+    private var ignoredAppsEmptyLabel: NSTextField?
+    private var ignoredAppsCancellable: AnyCancellable?
 
     /// 快捷键改完后回调，由 AppDelegate 重新注册全局热键
     var onHotKeysChanged: (() -> Void)?
@@ -24,12 +29,16 @@ final class SettingsController: NSWindowController {
     init(store: Store) {
         self.store = store
         super.init(window: nil)
+        ignoredAppsCancellable = store.$ignoredApps
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshIgnoredAppPicker() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
     func show() {
         if window == nil { buildWindow() }
+        refreshIgnoredAppPicker()
         window?.center()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -39,7 +48,7 @@ final class SettingsController: NSWindowController {
 
     private func buildWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 470),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -60,6 +69,7 @@ final class SettingsController: NSWindowController {
         ])
 
         root.addArrangedSubview(generalSection())
+        root.addArrangedSubview(ignoredAppsSection())
         root.addArrangedSubview(hoverSection())
         root.addArrangedSubview(shortcutSection())
         root.addArrangedSubview(dataSection())
@@ -120,6 +130,67 @@ final class SettingsController: NSWindowController {
         delayLabel = label
         box.addArrangedSubview(delayRow)
         return box
+    }
+
+    private func ignoredAppsSection() -> NSView {
+        let box = section(title: "忽略的 App")
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 10
+
+        let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+        picker.widthAnchor.constraint(equalToConstant: 250).isActive = true
+        ignoredAppPicker = picker
+        row.addArrangedSubview(picker)
+
+        let restore = NSButton(title: "恢复", target: self, action: #selector(restoreIgnoredApp))
+        restore.isBordered = false
+        restore.font = Theme.font(12)
+        restore.contentTintColor = Theme.secondary
+        restore.setAccessibilityLabel("恢复选中的忽略应用")
+        restoreIgnoredAppButton = restore
+        row.addArrangedSubview(restore)
+        box.addArrangedSubview(row)
+
+        let empty = NSTextField(labelWithString: "当前没有忽略的 App")
+        empty.font = Theme.font(11)
+        empty.textColor = Theme.tertiary
+        ignoredAppsEmptyLabel = empty
+        box.addArrangedSubview(empty)
+
+        refreshIgnoredAppPicker()
+        return box
+    }
+
+    private func refreshIgnoredAppPicker() {
+        guard let picker = ignoredAppPicker else { return }
+        let bundleIDs = store.ignoredApps.sorted()
+        let names = Dictionary(uniqueKeysWithValues: bundleIDs.map { ($0, ignoredAppName($0)) })
+        let choices = IgnoredAppChoice.make(bundleIDs: bundleIDs, displayNames: names)
+
+        picker.removeAllItems()
+        for choice in choices {
+            picker.addItem(withTitle: choice.title)
+            picker.lastItem?.representedObject = choice.bundleID
+        }
+        picker.isEnabled = !choices.isEmpty
+        restoreIgnoredAppButton?.isEnabled = !choices.isEmpty
+        ignoredAppsEmptyLabel?.isHidden = !choices.isEmpty
+    }
+
+    private func ignoredAppName(_ bundleID: String) -> String {
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.localizedName {
+            return running
+        }
+        guard let path = store.appPath(for: bundleID), let bundle = Bundle(path: path) else { return bundleID }
+        return (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+    }
+
+    @objc private func restoreIgnoredApp() {
+        guard let bundleID = ignoredAppPicker?.selectedItem?.representedObject as? String else { return }
+        store.unignoreApp(bundleID)
     }
 
     private func shortcutSection() -> NSView {

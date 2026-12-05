@@ -11,6 +11,9 @@ final class StatusBarController {
     var onToggleCollapse: (() -> Void)?
     var onSettings: (() -> Void)?
     var collapsedState: () -> Bool = { false }
+    /// 快捷键文案由 AppDelegate 注入：改键后提示要跟着变，不能写死 ⌃⌥B
+    var openShortcutText: () -> String = { "⌃⌥B" }
+    var collapseShortcutText: () -> String = { "⌃⌥H" }
 
     private var hoverTimer: Timer?
     private var trackingArea: NSTrackingArea?
@@ -31,7 +34,7 @@ final class StatusBarController {
             button.target = self
             button.action = #selector(handleClick)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.toolTip = "BarTools · ⌃⌥B 唤出"
+            button.toolTip = tooltipText()
 
             let area = NSTrackingArea(
                 rect: button.bounds,
@@ -43,6 +46,15 @@ final class StatusBarController {
             trackingArea = area
         }
         statusItem = item
+    }
+
+    private func tooltipText() -> String {
+        "BarTools · \(openShortcutText()) 唤出"
+    }
+
+    /// 改完快捷键后刷新提示文案（tooltip + 右键菜单每次弹出时现算）
+    func refreshShortcutHints() {
+        statusItem?.button?.toolTip = tooltipText()
     }
 
     // NSTrackingArea 的 owner 回调发的是无参选择器 mouseEntered: / mouseExited:，
@@ -77,8 +89,11 @@ final class StatusBarController {
         guard let statusItem else { return }
         let menu = NSMenu()
         menu.addItem(withTitle: "整理菜单栏", action: #selector(openTidy), keyEquivalent: "")
+        let collapseTitle = collapsedState()
+            ? "展开菜单栏图标 \(collapseShortcutText())"
+            : "收起菜单栏图标 \(collapseShortcutText())"
         let collapseItem = NSMenuItem(
-            title: collapsedState() ? "展开菜单栏图标 ⌃⌥H" : "收起菜单栏图标 ⌃⌥H",
+            title: collapseTitle,
             action: #selector(toggleCollapse),
             keyEquivalent: ""
         )

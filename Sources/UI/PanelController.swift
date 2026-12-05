@@ -44,9 +44,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible else { return event }
             if event.keyCode == 53 { // Esc
-                self.hide()
+                self.hide(reason: "esc")
                 return nil
             }
+            // 搜索框默认吃键盘，但方向键/回车想要的是"在格子里走"，这里转给分区板
+            if self.panelView?.handleBoardNavigation(event) == true { return nil }
             return event
         }
 
@@ -55,7 +57,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.hide()
+            self?.hide(reason: "requestClose")
         }
 
         // 右键菜单关掉后：面板还开着就把 key 要回来（否则方向键、Esc 全失效），
@@ -69,7 +71,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             if NSApp.isActive {
                 panel.makeKey()
             } else if !self.sticky, self.store.closeOnResign {
-                self.hide()
+                self.hide(reason: "menuClose")
             }
         }
 
@@ -146,7 +148,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         let panel = ensurePanel()
         if panel.isVisible {
             // 这次收起是用户主动点的图标：紧接着 App 会被激活，不能让 becomeActive 又把它拉回来
-            hide(userInitiated: true)
+            hide(userInitiated: true, reason: "toggle")
         } else {
             show(anchor: anchor)
         }
@@ -155,8 +157,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// 刚刚被用户主动收起：`applicationDidBecomeActive` 触发的 reveal 要在这段时间窗口内让路
     private var suppressRevealUntil = Date.distantPast
     var isRevealSuppressed: Bool { Date() < suppressRevealUntil }
+    /// 本次显示的时刻：用来识别"刚拉起来就被系统收回 key"的误判
+    private var shownAt = Date.distantPast
+    /// 这次是悬停打开的：鼠标离开面板就自动收起（只对悬停路径生效，点开的不跟鼠标）
+    private var hoverOpened = false
+    private var hoverWatch: Timer?
 
-    func show(anchor rawAnchor: NSRect?) {
+    /// activateApp=false 给悬停展开用：不抢前台 App 的焦点，只把面板浮上来
+    func show(anchor rawAnchor: NSRect?, activateApp: Bool = true) {
         let panel = ensurePanel()
         // 已在显示：只前置，不重算位置，避免重复打开时面板跳位
         if panel.isVisible {
@@ -189,13 +197,25 @@ final class PanelController: NSObject, NSWindowDelegate {
 
         panel.setFrame(frame, display: true)
         rememberedFrame = panel.frame
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        // 后台常驻的 App 抢不到激活时，至少保证面板浮在最前面
-        if !NSApp.isActive { panel.orderFrontRegardless() }
-        btlog("panel.show frame=\(panel.frame) anchor=\(anchor.map { "\($0)" } ?? "nil") visible=\(panel.isVisible) active=\(NSApp.isActive)")
+        if activateApp {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            // 后台常驻的 App 抢不到激活时，至少保证面板浮在最前面
+            if !NSApp.isActive { panel.orderFrontRegardless() }
+        } else {
+            // 悬停打开只显示、不激活：非激活面板去 makeKey 会被系统立刻收回，
+            // resignKey 又把面板关掉（表现为"悬停展开 1 秒后自己消失"），
+            // 而且会把你正在别的 App 里打的字抢走
+            panel.orderFrontRegardless()
+        }
+        shownAt = Date()
+        hoverOpened = !activateApp
+        if hoverOpened { startHoverWatch() }
+        btlog("panel.show frame=\(panel.frame) anchor=\(anchor.map { "\($0)" } ?? "nil") visible=\(panel.isVisible) active=\(NSApp.isActive) hover=\(!activateApp)")
 
         panelView?.showMode(.tidy)   // 单页面板：打开即是分区板
+        // 只有"用户主动打开"才把焦点放进搜索框；悬停打开不抢键盘
+        if activateApp { panelView?.focusSearchOnOpen() }
         store.scanMenuBarIfStale(1)  // 打开面板就要看到「此刻真实的菜单栏」，闸门压到 1s
         startMenuBarRefresh()
         startOutsideClickWatch()
@@ -227,11 +247,15 @@ final class PanelController: NSObject, NSWindowDelegate {
         panelView?.showMode(.tidy)
     }
 
-    func hide(userInitiated: Bool = false) {
+    func hide(userInitiated: Bool = false, reason: String = "manual") {
+        // 已经收起就别重复 orderOut：收起链条上常有 esc/resignKey 接连到达
+        guard panel?.isVisible == true else { return }
         if userInitiated { suppressRevealUntil = Date().addingTimeInterval(0.6) }
-        btlog("panel.hide\(userInitiated ? " user=true" : "")")
+        btlog("panel.hide\(userInitiated ? " user=true" : "") reason=\(reason)")
         stopMenuBarRefresh()
         stopOutsideClickWatch()
+        stopHoverWatch()
+        hoverOpened = false
         panel?.orderOut(nil)
     }
 
@@ -255,8 +279,34 @@ final class PanelController: NSObject, NSWindowDelegate {
                point.y > screen.visibleFrame.maxY {
                 return
             }
-            self.hide()
+            self.hide(reason: "outsideClick")
         }
+    }
+
+    /// 悬停打开的面板：指针离开面板（且不在菜单栏条带里）就收起。
+    /// 以前靠 resignKey 误打误撞来实现，面板一稳定反而"划开也不收"，这里补上显式路径
+    private func startHoverWatch() {
+        stopHoverWatch()
+        // 用定时器直接读全局鼠标位置，不依赖 mouseMoved 事件：面板是非激活窗口，
+        // 合成/跨 App 的移动事件不保证送到，读坐标最稳
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let panel = self.panel, panel.isVisible, self.hoverOpened else { return }
+            let point = NSEvent.mouseLocation
+            if panel.frame.contains(point) { return }
+            // 回到菜单栏（状态项）区域不算离开：那里由悬停/点击自己处理，先收会闪
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+               point.y > screen.visibleFrame.maxY {
+                return
+            }
+            self.hide(reason: "hoverOut")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverWatch = timer
+    }
+
+    private func stopHoverWatch() {
+        hoverWatch?.invalidate()
+        hoverWatch = nil
     }
 
     private func stopOutsideClickWatch() {
@@ -361,7 +411,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         // 后台时的"点别处关闭"交给 show() 里装的全局点击监听。
         guard NSApp.isActive else { return }
         guard !sticky, store.closeOnResign else { return }
-        hide()
+        // 面板刚被拉起来这一秒里，系统正在把激活/key 还给上一个 App：这时 resignKey
+        // 不代表"用户点了别处"，跟着收起就是"悬停打开后 1 秒自己消失"
+        guard Date().timeIntervalSince(shownAt) > 1.2 else {
+            btlog("panel resign key ignored grace")
+            return
+        }
+        hide(reason: "resignKey")
     }
 }
 

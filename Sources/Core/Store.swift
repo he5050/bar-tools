@@ -172,12 +172,9 @@ final class Store: ObservableObject {
     private var toastWorkItem: DispatchWorkItem?
     private var lastCatalogRefresh = Date.distantPast
     private var lastMenuBarScan = Date.distantPast
-    /// 扫描进行中：避免定时刷新和用户操作并发扫描
-    private var menuBarScanInFlight = false
     /// App 启停触发的补扫合并用：短时间内多次启停只扫一次
     private var scanSoonWork: DispatchWorkItem?
-    /// 扫描进行中又收到扫描请求：本轮结束后立刻补一轮
-    private var scanAgainAfterCurrent = false
+    private let menuBarScanCoordinator = ScanCompletionCoordinator()
 
     init() {
         // 菜单栏图标的增减几乎都来自 App 启停。NSWorkspace 的启停通知在 macOS 上
@@ -483,16 +480,18 @@ final class Store: ObservableObject {
             showToast("当前系统不支持按 App 隐藏")
             return
         }
-        scanMenuBarIfStale(5)
-        let ids = manageableBundleIDs()
-        guard !ids.isEmpty else {
-            showToast("没找到可收起的图标")
-            return
+        scanMenuBar { [weak self] in
+            guard let self else { return }
+            let ids = self.manageableBundleIDs()
+            guard !ids.isEmpty else {
+                self.showToast("没找到可收起的图标")
+                return
+            }
+            self.hiddenApps.formUnion(ids)
+            self.persistHidden()
+            self.applyHider()
+            self.showToast("已收起 \(ids.count) 个图标")
         }
-        hiddenApps.formUnion(ids)
-        persistHidden()
-        applyHider()
-        showToast("已收起 \(ids.count) 个图标")
     }
 
     /// 一键放回：清空收纳名单，图标全部回到菜单栏
@@ -608,10 +607,13 @@ final class Store: ObservableObject {
         scanMenuBar()
     }
 
-    func scanMenuBar() {
-        // 防重入：定时刷新 + 用户操作可能叠在一起，同时扫两遍既浪费又会让列表抖动
-        guard !menuBarScanInFlight else { scanAgainAfterCurrent = true; return }
-        menuBarScanInFlight = true
+    func scanMenuBar(completion: (() -> Void)? = nil) {
+        // 强制刷新请求若遇到正在进行的扫描，会等补扫完成后才收到回调。
+        guard menuBarScanCoordinator.requestScan(completion: completion) else { return }
+        performMenuBarScan()
+    }
+
+    private func performMenuBarScan() {
         lastMenuBarScan = Date()
         refreshAXTrust()
         // 上一轮的结果要在主线程取，后台扫描拿它做"定向补扫"的对照
@@ -642,7 +644,6 @@ final class Store: ObservableObject {
                 : []
             btlog("menuBar scan \(Int(Date().timeIntervalSince(started) * 1000))ms items=\(items.count) noAX=\(noAX.count)")
             DispatchQueue.main.async {
-                self.menuBarScanInFlight = false
                 // 输入法/聚焦这类走偏好域的项以系统为准：用户在系统设置里改过，面板要跟上
                 self.reconcilePreferenceItems()
                 // 内容没变就不广播，避免下游无条件重建视图
@@ -653,12 +654,9 @@ final class Store: ObservableObject {
                 }
                 let mergedNoAX = self.mergeNoAXWithGrace(noAX)
                 if self.noAXMenuBarApps != mergedNoAX { self.noAXMenuBarApps = mergedNoAX }
-            }
-            // 扫描期间又有人要扫：这一轮扫完马上补一轮，别把请求丢掉
-            DispatchQueue.main.async {
-                guard self.scanAgainAfterCurrent else { return }
-                self.scanAgainAfterCurrent = false
-                self.scanMenuBar()
+                if self.menuBarScanCoordinator.finishCurrentScan() {
+                    self.performMenuBarScan()
+                }
             }
         }
     }
@@ -765,41 +763,30 @@ final class Store: ObservableObject {
 
     /// 从备份 JSON 恢复配置；格式不符或字段缺失会抛出错误，不改动现有数据
     func restoreBackup(data: Data) throws {
-        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hidden = dict["hidden"] as? [String: Any] else {
-            throw BackupError.invalidFormat
-        }
+        // Decode the full document before touching state, preferences, or menu bar assertions.
+        let backup = try BackupDocument.decode(data)
 
-        hiddenApps = Set((hidden["apps"] as? [String]) ?? [])
-        hiddenSystemItems = Set((hidden["systemItems"] as? [Int]) ?? [])
-        ignoredApps = Set((hidden["ignored"] as? [String]) ?? [])
+        hiddenApps = Set(backup.hidden.apps)
+        hiddenSystemItems = Set(backup.hidden.systemItems)
+        ignoredApps = Set(backup.hidden.ignored ?? [])
+        shelf = backup.shelf
+            .map { ShelfEntry(path: $0.path, name: $0.name) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
 
-        if let shelfRaw = dict["shelf"],
-           let shelfData = try? JSONSerialization.data(withJSONObject: shelfRaw),
-           let entries = try? JSONDecoder().decode([ShelfEntry].self, from: shelfData) {
-            shelf = entries.filter { FileManager.default.fileExists(atPath: $0.path) }
-        }
-
-        if let prefs = dict["preferences"] as? [String: Any] {
-            if let v = prefs["hoverOpen"] as? Bool { hoverOpen = v }
-            if let v = prefs["hoverDelay"] as? Double { hoverDelay = v }
-            if let v = prefs["closeOnResign"] as? Bool { closeOnResign = v }
-            if let v = prefs["rememberPanelFrame"] as? Bool { rememberPanelFrame = v }
-            if let v = prefs["searchEnabled"] as? Bool { searchEnabled = v }
-            if let order = prefs["boardOrder"] as? [String] {
-                // 去重：重复 id 会让面板排序时的字典初始化直接崩溃（外部编辑/合并过的备份很容易带重复）
-                var seen = Set<String>()
-                let clean = order.filter { seen.insert($0).inserted }
-                boardOrder = clean
-                saveBoardOrder(clean)
-            }
-            if let b = prefs["openPanelKey"] as? [String: Int] {
-                openPanelBinding = KeyBinding(keyCode: UInt32(b["keyCode"] ?? 0), modifiers: UInt32(b["modifiers"] ?? 0))
-            }
-            if let b = prefs["toggleMenuBarKey"] as? [String: Int] {
-                toggleMenuBarBinding = KeyBinding(keyCode: UInt32(b["keyCode"] ?? 0), modifiers: UInt32(b["modifiers"] ?? 0))
-            }
-        }
+        let prefs = backup.preferences
+        hoverOpen = prefs.hoverOpen
+        hoverDelay = prefs.hoverDelay
+        closeOnResign = prefs.closeOnResign
+        rememberPanelFrame = prefs.rememberPanelFrame
+        searchEnabled = prefs.searchEnabled
+        // 去重：重复 id 会让面板排序时的字典初始化直接崩溃（外部编辑/合并过的备份很容易带重复）
+        var seen = Set<String>()
+        let clean = prefs.boardOrder.filter { seen.insert($0).inserted }
+        boardOrder = clean
+        saveBoardOrder(clean)
+        openPanelBinding = KeyBinding(keyCode: prefs.openPanelKey.keyCode, modifiers: prefs.openPanelKey.modifiers)
+        toggleMenuBarBinding = KeyBinding(keyCode: prefs.toggleMenuBarKey.keyCode,
+                                          modifiers: prefs.toggleMenuBarKey.modifiers)
 
         persistHidden()
         persist()
@@ -809,10 +796,6 @@ final class Store: ObservableObject {
     private func bindingDict(_ binding: KeyBinding) -> [String: Int] {
         ["keyCode": Int(binding.keyCode), "modifiers": Int(binding.modifiers)]
     }
-}
-
-enum BackupError: Error {
-    case invalidFormat
 }
 
 // MARK: - 调试辅助（仅内存，不落盘）

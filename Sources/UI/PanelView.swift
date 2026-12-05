@@ -4,35 +4,35 @@ import Combine
 final class PanelView: NSView, NSTextFieldDelegate {
     enum Mode { case main, tidy }
 
-    private let store: Store
-    private let searchArea = NSView()
-    private let searchField = NSTextField()
-    private let contentArea = NSView()
-    private let hintLabel = NSTextField(labelWithString: "")
-    private let primaryButton = NSButton()
-    private let secondaryButton = NSButton()
+    let store: Store
+    let searchArea = NSView()
+    let searchField = NSTextField()
+    let contentArea = NSView()
+    let hintLabel = NSTextField(labelWithString: "")
+    let primaryButton = NSButton()
+    let secondaryButton = NSButton()
     /// 页脚右下角的设置入口：常驻、不随模式隐藏
-    private let settingsButton = HoverLinkButton()
+    let settingsButton = HoverLinkButton()
 
     /// 收起态：搜索框与页脚折起来，只留计数栏 + 一行图标
     private(set) var isCollapsed = false
-    private weak var topSeparatorView: NSView?
-    private weak var bottomSeparatorView: NSView?
-    private weak var footerView: NSView?
-    private var searchHeightConstraint: NSLayoutConstraint!
-    private var footerHeightConstraint: NSLayoutConstraint!
+    weak var topSeparatorView: NSView?
+    weak var bottomSeparatorView: NSView?
+    weak var footerView: NSView?
+    var searchHeightConstraint: NSLayoutConstraint!
+    var footerHeightConstraint: NSLayoutConstraint!
 
     /// 面板只有一个页面：分区板
-    private var mode: Mode = .tidy
-    private var tidyDraft: [MenuBarItemInfo] = []
-    private var currentResults: [AppInfo] = []
+    var mode: Mode = .tidy
+    var tidyDraft: [MenuBarItemInfo] = []
+    var currentResults: [AppInfo] = []
     /// 分区板跨栏过滤词（tidy 模式下搜索框的内容）
-    private var tidyQuery = ""
-    private var cancellables = Set<AnyCancellable>()
-    private var contentHeightNeeded: CGFloat = 200
-    private weak var occupancyButton: NSButton?
+    var tidyQuery = ""
+    var cancellables = Set<AnyCancellable>()
+    var contentHeightNeeded: CGFloat = 200
+    weak var occupancyButton: NSButton?
     /// 分区板实例（tidy 模式），用于串接键盘焦点环
-    private weak var board: MenuBarBoard?
+    weak var board: MenuBarBoard?
 
     /// 面板内容高度变化时通知外层调整窗口
     var onHeightChange: ((CGFloat) -> Void)?
@@ -537,266 +537,6 @@ final class PanelView: NSView, NSTextFieldDelegate {
         refreshContent()
     }
 
-    // MARK: - Sub builders
-
-    private func makeHeader(
-        title: String,
-        count: Int,
-        trailing: String?,
-        action: (() -> Void)? = nil
-    ) -> NSView {
-        let container = NSView()
-        let titleLabel = NSTextField.label(title, size: 12, weight: .semibold, color: Theme.secondary)
-        let countLabel = NSTextField.label("\(count)", size: 12, color: Theme.tertiary)
-        let stack = NSStackView(views: [titleLabel, countLabel])
-        stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-        ])
-
-        if let trailing {
-            let button = NSButton(title: trailing, target: nil, action: nil)
-            button.isBordered = false
-            button.font = Theme.font(12)
-            button.contentTintColor = Theme.tertiary
-            button.translatesAutoresizingMaskIntoConstraints = false
-            if let action {
-                let handler = ActionBox(action)
-                objc_setAssociatedObject(button, "actionBox", handler, .OBJC_ASSOCIATION_RETAIN)
-                button.target = handler
-                button.action = #selector(ActionBox.invoke)
-            } else {
-                button.isEnabled = false
-            }
-            container.addSubview(button)
-            NSLayoutConstraint.activate([
-                button.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                button.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-            ])
-        }
-
-        return container
-    }
-
-    private func makeIconButton(_ symbol: String, handler: @escaping () -> Void) -> NSView {
-        let box = ActionBox(handler)
-        let symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage()
-        symbolImage.isTemplate = true
-        let button = NSButton(image: symbolImage, target: box, action: #selector(ActionBox.invoke))
-        button.isBordered = false
-        button.imageScaling = .scaleProportionallyDown
-        button.contentTintColor = Theme.secondary
-        button.image?.size = NSSize(width: 16, height: 16)
-        button.contentTintColor = Theme.tertiary
-        button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 20),
-            button.heightAnchor.constraint(equalToConstant: 20)
-        ])
-        objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
-        button.setAccessibilityLabel(symbol == "plus.circle" ? "加入收纳栏" : symbol)
-        return button
-    }
-
-    private func makeResultAccessory(app: AppInfo, index: Int) -> NSView {
-        var views: [NSView] = []
-        if index < 9 {
-            let badge = NSTextField.label("⌘\(index + 1)", size: 12, color: Theme.tertiary)
-            badge.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-            views.append(badge)
-        }
-        if store.isInShelf(app.path) {
-            let check = NSImageView(image: NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil) ?? NSImage())
-            check.contentTintColor = Theme.tertiary
-            check.translatesAutoresizingMaskIntoConstraints = false
-            check.widthAnchor.constraint(equalToConstant: 16).isActive = true
-            check.heightAnchor.constraint(equalToConstant: 16).isActive = true
-            check.setAccessibilityLabel("已在收纳栏")
-            views.append(check)
-        } else {
-            views.append(makeIconButton("plus.circle") { [weak self] in
-                self?.store.addToShelf(app)
-            })
-        }
-        let stack = NSStackView(views: views)
-        stack.orientation = .horizontal
-        stack.spacing = 8
-        return stack
-    }
-
-    private func installHeader(_ header: NSView) {
-        header.translatesAutoresizingMaskIntoConstraints = false
-        contentArea.addSubview(header)
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 8),
-            header.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor, constant: Theme.inset),
-            header.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -Theme.inset),
-            header.heightAnchor.constraint(equalToConstant: 20)
-        ])
-    }
-
-    private func installList(_ list: ReorderListView) {
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        scroll.documentView = list
-        list.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: list.contentHeight)
-        list.autoresizingMask = [.width]
-
-        contentArea.addSubview(scroll)
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 34),
-            scroll.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor, constant: 8),
-            scroll.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -8),
-            scroll.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor)
-        ])
-    }
-
-    private func installGrid(_ grid: GridView) {
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        scroll.documentView = grid
-        grid.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: grid.contentHeight)
-        grid.autoresizingMask = [.width]
-
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        let button = NSButton(title: occupancyText(), target: nil, action: nil)
-        button.isBordered = false
-        button.font = Theme.font(12)
-        button.contentTintColor = Theme.tertiary
-        button.alignment = .left
-        button.translatesAutoresizingMaskIntoConstraints = false
-        let box = ActionBox { [weak self] in self?.showMode(.tidy) }
-        objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
-        button.target = box
-        button.action = #selector(ActionBox.invoke)
-        occupancyButton = button
-        bar.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
-            button.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            button.trailingAnchor.constraint(lessThanOrEqualTo: bar.trailingAnchor)
-        ])
-
-        contentArea.addSubview(scroll)
-        contentArea.addSubview(bar)
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 34),
-            scroll.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor, constant: 8),
-            scroll.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -8),
-            scroll.bottomAnchor.constraint(equalTo: bar.topAnchor),
-
-            bar.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor, constant: Theme.inset),
-            bar.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -Theme.inset),
-            bar.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor, constant: -2),
-            bar.heightAnchor.constraint(equalToConstant: 26)
-        ])
-    }
-
-    private func installOccupancyBar() {
-        let button = NSButton(title: occupancyText(), target: nil, action: nil)
-        button.isBordered = false
-        button.font = Theme.font(12)
-        button.contentTintColor = Theme.tertiary
-        button.translatesAutoresizingMaskIntoConstraints = false
-        let box = ActionBox { [weak self] in self?.showMode(.tidy) }
-        objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
-        button.target = box
-        button.action = #selector(ActionBox.invoke)
-        occupancyButton = button
-
-        contentArea.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
-            button.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor, constant: -8)
-        ])
-    }
-
-    private func occupancyText() -> String {
-        let count = store.menuBarItems.count
-        return count > 0
-            ? "菜单栏还有 \(count) 个图标在占位 → 查看"
-            : "查看菜单栏图标占用 →"
-    }
-
-    private func installEmptyState(
-        icon: String,
-        title: String,
-        detail: String,
-        actionTitle: String?,
-        action: (() -> Void)?
-    ) {
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-
-        let imageView = NSImageView(image: NSImage(systemSymbolName: icon, accessibilityDescription: nil) ?? NSImage())
-        imageView.contentTintColor = Theme.tertiary
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleLabel = NSTextField.label(title, size: 16, color: Theme.secondary)
-        titleLabel.alignment = .center
-        let detailLabel = NSTextField.label(detail, size: 12, color: Theme.tertiary)
-        detailLabel.alignment = .center
-
-        let stack = NSStackView(views: [imageView, titleLabel, detailLabel])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            imageView.widthAnchor.constraint(equalToConstant: 28),
-            imageView.heightAnchor.constraint(equalToConstant: 28),
-            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-        ])
-
-        if let actionTitle, let action {
-            let box = ActionBox(action)
-            let button = NSButton(title: actionTitle, target: box, action: #selector(ActionBox.invoke))
-            button.isBordered = false
-            button.font = Theme.font(12, .medium)
-            button.contentTintColor = Theme.secondary
-            button.translatesAutoresizingMaskIntoConstraints = false
-            objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
-            container.addSubview(button)
-            NSLayoutConstraint.activate([
-                button.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 8),
-                button.centerXAnchor.constraint(equalTo: container.centerXAnchor)
-            ])
-        }
-
-        contentArea.addSubview(container)
-        NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 34),
-            container.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
-            container.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor)
-        ])
-    }
-
-    private func shortened(_ path: String) -> String {
-        path
-            .replacingOccurrences(of: NSHomeDirectory(), with: "~")
-            .replacingOccurrences(of: ".app", with: "")
-    }
 
     // MARK: - Footer
 
@@ -895,6 +635,18 @@ final class PanelView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(searchField)
     }
 
+    /// 面板被用户主动打开时调用一次：把焦点放进搜索框
+    func focusSearchOnOpen() {
+        guard store.searchEnabled, !isCollapsed else { return }
+        focusSearch()
+    }
+
+    /// 方向键/回车转给分区板：搜索框默认吃键盘，但用户按方向键想的是"在格子里走"
+    func handleBoardNavigation(_ event: NSEvent) -> Bool {
+        guard !isCollapsed, let board else { return false }
+        return board.handleNavigationKey(event)
+    }
+
     func showMode(_ newMode: Mode) {
         store.scanMenuBarIfStale()
         if newMode == .tidy {
@@ -946,9 +698,9 @@ final class PanelView: NSView, NSTextFieldDelegate {
         if !showSearch {
             // 关掉搜索框就把过滤词一起清掉：否则板上还挂着上一次的筛选，用户看不到入口却看不到全部
             clearSearch()
-        } else if !isCollapsed {
-            DispatchQueue.main.async { [weak self] in self?.focusSearch() }
         }
+        // 注意：这里不再抢焦点。applyChrome 会被隐藏/忽略/开关等任意状态变化触发，
+        // 每变一次就把焦点从画布/拖动里拽回搜索框，键盘和拖拽都会被中途打断
         notifyHeight()
     }
 
@@ -962,7 +714,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
 
 /// 把闭包塞进 target/action
 final class ActionBox: NSObject {
-    private let handler: () -> Void
+    let handler: () -> Void
     init(_ handler: @escaping () -> Void) { self.handler = handler }
     @objc func invoke() { handler() }
 }

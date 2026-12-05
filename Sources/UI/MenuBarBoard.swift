@@ -12,14 +12,18 @@ final class MenuBarBoard: NSView {
         let searchKey: String
         /// 菜单栏项标题里的未读数（"13" / "99+"），画在图标右上角，与 App 图标上的角标一致
         var badge: String?
+        /// 已收进面板但应用当前没运行：图标置灰，点按的作用是"从隐藏名单移除"而不是打开
+        var inactive: Bool = false
 
-        init(id: String, name: String, icon: NSImage, hidden: Bool, searchKey: String, badge: String? = nil) {
+        init(id: String, name: String, icon: NSImage, hidden: Bool, searchKey: String,
+             badge: String? = nil, inactive: Bool = false) {
             self.id = id
             self.name = name
             self.icon = icon
             self.hidden = hidden
             self.searchKey = searchKey
             self.badge = badge
+            self.inactive = inactive
         }
     }
 
@@ -47,6 +51,11 @@ final class MenuBarBoard: NSView {
 
     /// 可接收键盘方向键的格子视图，供面板串接 Tab 焦点环
     var keyboardView: NSView { canvas }
+
+    /// 方向键/回车：面板的搜索框默认拿焦点，键盘事件由 PanelController 转发到这里
+    func handleNavigationKey(_ event: NSEvent) -> Bool {
+        canvas.handleNavigationKey(event)
+    }
 
     /// 条目增减导致所需高度变化时回传给面板，让窗口跟着长/缩
     var onContentHeightChange: ((CGFloat) -> Void)?
@@ -148,6 +157,13 @@ final class MenuBarBoard: NSView {
                 return
             }
             guard let bundleID = Self.bundleID(of: item.id) else { return }
+            if item.hidden && item.inactive {
+                // 未运行的隐藏项：打开它只会再被藏起来，这里按"恢复"处理
+                self.store.setAppHidden(bundleID, hidden: false)
+                self.store.showToast("\(item.name) 未运行，已从隐藏名单移除")
+                self.reload()
+                return
+            }
             btlog("activate \(bundleID)")
             self.store.activateApp(bundleID)
             closePanel()
@@ -284,18 +300,22 @@ final class MenuBarBoard: NSView {
 
         for bundleID in store.hiddenApps.sorted() where bundleID != own {
             guard !store.isIgnored(bundleID) else { continue }
-            // 上段画的是"我把它收进面板了"的 App，但只有它还在跑才有图标可收：
-            // App 退出后菜单栏上本来就没它了，板面再留一格就是点不动的幽灵
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
-            let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+            // 隐藏名单里可能留着已经退出的 App：它现在没有菜单栏图标，但名单还在。
+            // 以前这种条目直接不出格，用户既看不到"我还藏着它"，也没法在它没运行时恢复。
+            // 现在给一格置灰的：点按 = 从隐藏名单移除；App 卸干净了（找不到安装路径）才不出格。
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            let path = store.appPath(for: bundleID)
+            guard running != nil || path != nil else { continue }
             let bundle = path.flatMap { Bundle(path: $0) }
-            let name = app.localizedName
+            let name = running?.localizedName
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? bundleID
-            let icon = path.map { IconCache.shared.icon(path: $0) } ?? NSImage()
+            let icon = running.map { IconCache.shared.icon(pid: $0.processIdentifier) }
+                ?? path.map { IconCache.shared.icon(path: $0) }
+                ?? NSImage()
             result.append(Item(id: "app:\(bundleID)", name: name, icon: icon, hidden: true,
-                               searchKey: AppCatalog.searchKey(for: name)))
+                               searchKey: AppCatalog.searchKey(for: name), inactive: running == nil))
         }
 
         for entry in SystemMenuBarCatalog.allItems where store.isSystemItemHidden(entry.index) {
@@ -395,6 +415,13 @@ final class MenuBarBoard: NSView {
         if idParts[0] == "app" {
             // 同一 App 的第二枚图标 id 形如 app:bundle@pid-index-x，隐藏粒度仍是整个 App
             let bundleID = idParts[1].split(separator: "@").first.map(String.init) ?? idParts[1]
+            // 置灰的隐藏项（应用没在运行）没有状态项可搬，点按/拖动只做一件事：从隐藏名单恢复
+            if item.hidden && item.inactive {
+                store.setAppHidden(bundleID, hidden: false)
+                store.showToast("已从隐藏名单移除 · \(item.name)")
+                reload()
+                return
+            }
             let willHide = !item.hidden
             if willHide {
                 pendingVisibleApps.remove(bundleID)

@@ -47,8 +47,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar.onToggleHover = { Store.shared.hoverOpen.toggle() }
         statusBar.onHover = { [weak self] in
             guard let self, self.panel.isVisible == false else { return }
-            self.panel.show(anchor: self.statusBar.anchorRect)
+            // 悬停打开不激活 App：否则会抢走你正在别处输入的焦点，而且非激活面板
+            // 拿 key 失败会被系统收回，面板刚出现就自己关掉
+            self.panel.show(anchor: self.statusBar.anchorRect, activateApp: false)
         }
+        statusBar.openShortcutText = { ShortcutString.string(Store.shared.openPanelBinding) }
+        statusBar.collapseShortcutText = { ShortcutString.string(Store.shared.toggleMenuBarBinding) }
         statusBar.install()
 
         // ⌘, 打开设置（LSUIElement 没有应用菜单，菜单快捷键只在弹出时生效，这里本地监听兜底）
@@ -186,6 +190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         appliedOpen = openBinding
         appliedToggle = toggleBinding
+        // 提示文案跟着实际键位走（tooltip / 右键菜单）
+        statusBar?.refreshShortcutHints()
     }
 
     @discardableResult
