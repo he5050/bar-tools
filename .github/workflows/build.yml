@@ -54,6 +54,29 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      - name: Release notes from CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Release 正文取 CHANGELOG 里对应的 "## [x.y.z]" 段落；
+          # 只用 generate_release_notes 的话，发出的 Release 只有一个 Full Changelog 链接
+          awk -v ver="[$VERSION]" '
+            index($0, "## " ver) == 1 { flag = 1; next }
+            flag && /^## \[/ { exit }
+            flag && /^\[[0-9]/ { next }
+            flag { print }
+          ' CHANGELOG.md > release_body.md
+          if [ ! -s release_body.md ]; then
+            echo "本版本未在 CHANGELOG.md 中登记。" > release_body.md
+          fi
+          PREV=$(git ls-remote --tags --refs origin "v*" | awk -F/ '{print $NF}' \
+            | grep -vx "$GITHUB_REF_NAME" | sort -V | tail -1)
+          if [ -n "$PREV" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$PREV" "$GITHUB_REF_NAME" >> release_body.md
+          fi
+          head -4 release_body.md
+
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -61,4 +84,4 @@ jobs:
           files: |
             dist/*.zip
             dist/*.sha256
-          generate_release_notes: true
+          body_path: release_body.md
