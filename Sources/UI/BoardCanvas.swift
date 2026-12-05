@@ -155,8 +155,11 @@ final class BoardCanvas: NSView {
     private func syncDecorations(width: CGFloat) {
         // tooltip 只在"格子集合真的变了"时重建：之前每次重绘都删了再加，鼠标划过面板时开销白白翻倍
         // 角标数字要进签名：未读数变了，tooltip 与 AX 标签都得跟着更新
-        let tipSignature = slots.map { $0.item.id + "/" + ($0.item.badge ?? "") }.joined(separator: ",")
-            + "@\(Int(width))"
+        // id 之外还要带上运行态 / 名称 / 角标：App 启动退出时格子位置没变，
+        // 但 AX 的 value/help 与 tooltip 必须从"应用未运行"改成"已收进面板"
+        let tipSignature = slots.map {
+            $0.item.id + "/" + ($0.item.inactive ? "i" : "a") + "/" + $0.item.name + "/" + ($0.item.badge ?? "")
+        }.joined(separator: ",") + "@\(Int(width))"
         if tipSignature != lastTipSignature {
             lastTipSignature = tipSignature
             removeAllToolTips()
@@ -164,6 +167,8 @@ final class BoardCanvas: NSView {
                 addToolTip(NSRect(x: 0, y: 0, width: width, height: bounds.height), owner: self, userData: nil)
             }
             rebuildAXElements()
+            // 格子增减/换位后手型热区要跟着重算，否则光标会在旧位置继续显示成可点击
+            window?.invalidateCursorRects(for: self)
         }
 
         // 动画对齐：仅在格子集合 / 顺序 / 宽度变化时触发一次补间，避免每帧重置动画

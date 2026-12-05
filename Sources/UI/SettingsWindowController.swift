@@ -14,6 +14,11 @@ final class SettingsController: NSWindowController {
     private var restoreIgnoredAppButton: NSButton?
     private var ignoredAppsEmptyLabel: NSTextField?
     private var ignoredAppsCancellable: AnyCancellable?
+    /// 每个勾选框配一个取值闭包：窗口重新获得焦点时按 Store 的真实状态回填，
+    /// 避免在别处（右键菜单 / 导入备份）改过之后，这里还显示旧勾选
+    private var stateRefreshers: [(button: NSButton, value: () -> Bool)] = []
+    private var keyObserver: NSObjectProtocol?
+    private var defaultsObserver: NSObjectProtocol?
 
     /// 快捷键改完后回调，由 AppDelegate 重新注册全局热键
     var onHotKeysChanged: (() -> Void)?
@@ -36,9 +41,15 @@ final class SettingsController: NSWindowController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
+    deinit {
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    }
+
     func show() {
         if window == nil { buildWindow() }
         refreshIgnoredAppPicker()
+        refreshStates()
         window?.center()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -74,8 +85,28 @@ final class SettingsController: NSWindowController {
         root.addArrangedSubview(shortcutSection())
         root.addArrangedSubview(dataSection())
         root.addArrangedSubview(aboutSection())
+        // 六组统一左对齐、同宽：默认按内容宽度居中，会让"通用 / 忽略 / 悬停..."左边距参差
+        root.alignment = .leading
+        for sectionView in root.arrangedSubviews {
+            sectionView.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        }
 
         self.window = window
+        // 从状态栏菜单 / 导入备份改了设置后回到这个窗口，勾选要跟 Store 对齐
+        keyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.refreshStates()
+            self?.refreshIgnoredAppPicker()
+        }
+        // 右键菜单改悬停开关时窗口一直是 key，不会触发 didBecomeKey；
+        // 直接听偏好写入，勾选才能当场跟手
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshStates()
+            self?.refreshIgnoredAppPicker()
+        }
     }
 
     // MARK: - 分组
@@ -84,22 +115,22 @@ final class SettingsController: NSWindowController {
         let box = section(title: "通用")
         box.addArrangedSubview(checkRow(
             title: "开机时自动启动 BarTools",
-            state: store.launchAtLogin,
+            state: { self.store.launchAtLogin },
             toggle: { self.store.launchAtLogin = $0 }
         ))
         box.addArrangedSubview(checkRow(
             title: "面板失去焦点后自动关闭",
-            state: store.closeOnResign,
+            state: { self.store.closeOnResign },
             toggle: { self.store.closeOnResign = $0 }
         ))
         box.addArrangedSubview(checkRow(
             title: "记住面板上次打开的位置",
-            state: store.rememberPanelFrame,
+            state: { self.store.rememberPanelFrame },
             toggle: { self.store.rememberPanelFrame = $0 }
         ))
         box.addArrangedSubview(checkRow(
             title: "启用搜索框",
-            state: store.searchEnabled,
+            state: { self.store.searchEnabled },
             toggle: { self.store.searchEnabled = $0 }
         ))
         return box
@@ -109,7 +140,7 @@ final class SettingsController: NSWindowController {
         let box = section(title: "悬停展开")
         box.addArrangedSubview(checkRow(
             title: "鼠标停在状态栏图标上自动展开",
-            state: store.hoverOpen,
+            state: { self.store.hoverOpen },
             toggle: { self.store.hoverOpen = $0 }
         ))
 
@@ -332,6 +363,9 @@ final class SettingsController: NSWindowController {
             do {
                 try self?.store.restoreBackup(data: data)
                 self?.onHotKeysChanged?()
+                self?.applyHotKeyBindings(open: self?.store.openPanelBinding ?? .default,
+                                          toggle: self?.store.toggleMenuBarBinding ?? .defaultToggle)
+                self?.refreshStates()
                 self?.showImportResult(true, message: "已恢复备份配置")
             } catch {
                 self?.showImportResult(false, message: "备份文件格式不正确")
@@ -397,15 +431,24 @@ final class SettingsController: NSWindowController {
         return stack
     }
 
-    private func checkRow(title: String, state: Bool, toggle: @escaping (Bool) -> Void) -> NSView {
+    private func checkRow(title: String, state: @escaping () -> Bool, toggle: @escaping (Bool) -> Void) -> NSView {
         let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
-        button.state = state ? .on : .off
+        button.state = state() ? .on : .off
         button.font = Theme.font(13)
         let box = ActionBox { toggle(button.state == .on) }
         objc_setAssociatedObject(button, "actionBox", box, .OBJC_ASSOCIATION_RETAIN)
         button.target = box
         button.action = #selector(ActionBox.invoke)
+        stateRefreshers.append((button, state))
         return button
+    }
+
+    /// 按 Store 的真实值回填所有勾选框（不触发 action，只改显示）
+    func refreshStates() {
+        for item in stateRefreshers {
+            let on = item.value()
+            if (item.button.state == .on) != on { item.button.state = on ? .on : .off }
+        }
     }
 
     private func infoRow(title: String, value: String) -> NSView {

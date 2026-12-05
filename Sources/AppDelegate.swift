@@ -30,13 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.panel.toggle(anchor: self?.statusBar.anchorRect)
         }
         statusBar.onSettings = { [weak self] in
-            self?.settings.show()
+            self?.showSettings()
         }
         // 面板页脚右下角的齿轮也走这里：一个入口，两处触发
         NotificationCenter.default.addObserver(
             forName: .barToolsOpenSettings, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.settings.show()
+            self?.showSettings()
         }
         statusBar.onTidy = { [weak self] in
             self?.panel.show(anchor: self?.statusBar.anchorRect)
@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ⌘, 打开设置（LSUIElement 没有应用菜单，菜单快捷键只在弹出时生效，这里本地监听兜底）
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.modifierFlags.contains(.command), event.keyCode == 43 {
-                self?.settings.show()
+                self?.showSettings()
                 return nil
             }
             return event
@@ -119,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if ProcessInfo.processInfo.arguments.contains("--settings") {
-            settings.show()
+            showSettings()
         }
     }
 
@@ -169,6 +169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appliedToggle: KeyBinding?
 
     /// 按当前 Store 里保存的绑定注册两组全局热键；设置里改完快捷键后重新调用
+    /// 设置窗口是普通窗口，会和已经打开的面板叠在一起（窄屏上还会压住右侧控件）；
+    /// 打开设置前先把面板收掉，避免两个窗口互相遮挡
+    private func showSettings() {
+        panel?.hide(reason: "settings")
+        settings.show()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private func reregisterHotKeys(userInitiated: Bool = false) {
         let openBinding = Store.shared.openPanelBinding
         let toggleBinding = Store.shared.toggleMenuBarBinding

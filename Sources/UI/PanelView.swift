@@ -486,7 +486,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
         let title = NSTextField.label("欢迎使用 BarTools", size: 13, weight: .medium, color: Theme.secondary)
-        let detail = NSTextField(labelWithString: "点图标直接打开应用；按住图标拖到另一段，就在面板与菜单栏之间搬移。⌃⌥B 开合面板，右键可忽略不常用的 App。")
+        let detail = NSTextField(labelWithString: "点图标直接打开应用；按住图标拖到另一段，就在面板与菜单栏之间搬移。\(ShortcutString.string(store.openPanelBinding)) 开合面板，右键可忽略不常用的 App。")
         detail.font = Theme.font(11)
         detail.textColor = Theme.tertiary
         detail.alignment = .left
@@ -546,7 +546,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
             hintLabel.textColor = Theme.secondary
         } else {
             if mode == .tidy {
-                hintLabel.stringValue = "点按打开 · 拖动切换分组 · ⌃⌥H 收起"
+                hintLabel.stringValue = "点按打开 · 拖动切换分组 · \(ShortcutString.string(store.toggleMenuBarBinding)) 收起"
             } else if store.shelf.isEmpty {
                 hintLabel.stringValue = "点图标打开 · 在「整理菜单栏」里改收起名单"
             } else {
@@ -641,17 +641,36 @@ final class PanelView: NSView, NSTextFieldDelegate {
         focusSearch()
     }
 
-    /// 方向键/回车转给分区板：搜索框默认吃键盘，但用户按方向键想的是"在格子里走"
+    /// 方向键/回车转给分区板：搜索框默认吃键盘，但用户按方向键想的是"在格子里走"。
+    /// 例外：正在输入框里打字时，空格是文本、回车是输入法确认，都不能当"激活格子"；
+    /// 只有 ↓ 表示"离开输入框进格子"，其余按键交给字段编辑器。
     func handleBoardNavigation(_ event: NSEvent) -> Bool {
         guard !isCollapsed, let board else { return false }
-        return board.handleNavigationKey(event)
+        if event.keyCode == 49 { return false } // 空格永远留给输入（中文输入法选词也靠它）
+        guard let editor = window?.firstResponder as? NSTextView else {
+            return board.handleNavigationKey(event)
+        }
+        // 拼音/候选中：回车用于确认候选，不能拿去打开应用
+        if editor.hasMarkedText() { return false }
+        switch event.keyCode {
+        case 125: // ↓：把焦点交给画布，后面方向键就不再经过输入框
+            window?.makeFirstResponder(board.keyboardView)
+            return board.handleNavigationKey(event)
+        case 36: // 回车：打开当前过滤结果的第一项
+            return board.handleNavigationKey(event)
+        default:
+            return false
+        }
     }
 
     func showMode(_ newMode: Mode) {
         store.scanMenuBarIfStale()
         if newMode == .tidy {
+            // 清空搜索必须两头一起清：只改输入框/本地字段，分区板还挂着上一轮的过滤词，
+            // 重新打开面板会看到一块被筛空的板（只剩空态）
             searchField.stringValue = ""
             tidyQuery = ""
+            board?.filterQuery = ""
             store.scanMenuBarIfStale(3)
             tidyDraft = store.menuBarItems
         }

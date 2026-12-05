@@ -216,10 +216,15 @@ final class MenuBarBoard: NSView {
         store.scanMenuBarIfStale(15)
         let hidden = sorted(hiddenItems())
         let visible = sorted(visibleItems())
-        // 签名要带上「在哪一段」和「段内顺序」：只认集合的话，菜单栏上图标换位、
-        // 或者两个同 id 条目相邻交换时签名不变，面板就一直停在旧顺序上不刷新
-        let signature = "H:" + hidden.map(\.id).joined(separator: ",")
-            + "|V:" + visible.map(\.id).joined(separator: ",")
+        // 签名要带上「在哪一段」「段内顺序」，以及会直接画在格子上的状态：
+        // 只认 id 的话，App 启动/退出（inactive 翻转）、未读数变化、名称变化都不会重绘，
+        // 格子会一直停在旧状态——点一下还会按旧状态执行（例如把已运行的 App 当"未运行"从名单移除）
+        func signaturePart(_ items: [Item]) -> String {
+            items.map { item in
+                "\(item.id)/\(item.hidden ? "h" : "v")/\(item.inactive ? "i" : "a")/\(item.badge ?? "")/\(item.name)"
+            }.joined(separator: "§")
+        }
+        let signature = "H:" + signaturePart(hidden) + "|V:" + signaturePart(visible)
         canvas.filterQuery = filterQuery
         if signature != lastContentSignature {
             btlog("board changed hidden=\(hidden.count) visible=\(visible.count) V=[\(visible.map(\.id).joined(separator: "|"))]")

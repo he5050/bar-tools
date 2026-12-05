@@ -77,19 +77,34 @@ final class MenuBarHider {
 
     private static func scanInstalledApps() -> Set<String> {
         let fm = FileManager.default
-        let roots = [
-            "/Applications",
-            "/System/Applications",
-            "/System/Library/CoreServices/Applications",
-            NSHomeDirectory() + "/Applications"
+        let home = NSHomeDirectory()
+        // 用户真实会放 App 的地方都要覆盖：只扫 /Applications 与 ~/Applications 时，
+        // 从下载目录、桌面、外接盘直接启动的 App 永远进不了白名单，状态项会被压成 0 高。
+        var roots: [(url: URL, deep: Bool)] = [
+            (URL(fileURLWithPath: "/Applications"), true),
+            (URL(fileURLWithPath: "/System/Applications"), true),
+            (URL(fileURLWithPath: "/System/Library/CoreServices/Applications"), true),
+            (URL(fileURLWithPath: home + "/Applications"), true),
+            (URL(fileURLWithPath: home + "/Downloads"), true),
+            (URL(fileURLWithPath: home + "/Desktop"), true)
         ]
+        // 外接盘只看卷根和卷内 Applications 一层：整盘递归会在备份盘/素材盘上扫很久
+        let volumeKeys: [URLResourceKey] = [.volumeIsLocalKey]
+        for volume in fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys,
+                                           options: [.skipHiddenVolumes]) ?? [] where volume.path != "/" {
+            let local = (try? volume.resourceValues(forKeys: Set(volumeKeys)))?.volumeIsLocal ?? false
+            guard local else { continue }
+            roots.append((volume, false))
+            roots.append((volume.appendingPathComponent("Applications"), false))
+        }
+
         var ids = Set<String>()
         for root in roots {
-            guard let walker = fm.enumerator(
-                at: URL(fileURLWithPath: root),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
+            var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
+            if !root.deep { options.insert(.skipsSubdirectoryDescendants) }
+            guard let walker = fm.enumerator(at: root.url,
+                                             includingPropertiesForKeys: [.isDirectoryKey],
+                                             options: options) else { continue }
             for case let url as URL in walker where url.pathExtension == "app" {
                 if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
             }
@@ -120,9 +135,15 @@ final class MenuBarHider {
         // 白名单必须在这个 App 创建状态项之前就包含它，否则图标会被系统压成 0 高、事后补名单也不补画。
         // "运行中但清单里没有"就是清单过期的信号（典型：装完立刻启动，正好撞上 60s 节流），
         // 这时必须绕过节流重扫。系统自带 helper 不在四个安装目录里，排除掉免得每次启动都扫盘。
-        let unknown = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-            .subtracting(installedBundleIDs)
-            .filter { !$0.hasPrefix("com.apple.") }
+        // 只把"独立 App"当成清单外信号：Chrome / 微信 / 豆包都会拉起一堆内嵌 helper，
+        // 它们既不会创建菜单栏图标，也不在四个安装目录里；把它们算进来会导致每次开网页、
+        // 每次收消息都重建断言、整条菜单栏闪一下。
+        let unknown = Set(NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+            guard let id = app.bundleIdentifier, !id.hasPrefix("com.apple.") else { return nil }
+            guard app.activationPolicy != .prohibited else { return nil }
+            if let path = app.bundleURL?.path, path.contains(".app/Contents/") { return nil }
+            return installedBundleIDs.contains(id) ? nil : id
+        })
         let force = !unknown.isEmpty && Date().timeIntervalSince(lastForcedInventory) > 5
         if force { lastForcedInventory = Date() }
         refreshInventory(force: force)
