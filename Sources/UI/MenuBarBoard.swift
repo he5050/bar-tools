@@ -244,7 +244,12 @@ final class MenuBarBoard: NSView {
             canvas.setSections(hidden: hidden, visible: visible)
         }
         layoutCanvas()
-        sectionBar.update(hiddenCount: hidden.count, visibleCount: visible.count)
+        let filtering = !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let totalHidden = filtering ? hiddenItems(applyFilter: false).count : hidden.count
+        let totalVisible = filtering ? visibleItems(applyFilter: false).count : visible.count
+        sectionBar.update(hiddenCount: hidden.count, visibleCount: visible.count,
+                          totalHidden: totalHidden, totalVisible: totalVisible,
+                          filtering: filtering)
         updateSectionBarActive()
         onContentHeightChange?(requiredHeight)
     }
@@ -418,8 +423,6 @@ final class MenuBarBoard: NSView {
         return applyFilter ? result.filter(matchesQuery) : result
     }
 
-    /// 菜单栏项标题是「纯未读数」（13 / 99+ / 1,024）时当作角标；带任何文字就仍按名称后缀处理，
-    /// 免得把 "Docker Desktop 运行中" 这类状态标题误判成数字
     /// 菜单栏项标题是「纯未读数」（13 / 99+ / 13条）时当作角标；带任何 App 名或状态词就仍按名称后缀处理，
     /// 免得把 "Clash Verge" / "Docker Desktop 运行中" 这类标题误判成数字
     static func badge(from title: String) -> String? {

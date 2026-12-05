@@ -2,17 +2,15 @@ import AppKit
 import Combine
 
 final class PanelView: NSView, NSTextFieldDelegate {
-    enum Mode { case main, tidy }
-
     let store: Store
     let searchArea = NSView()
     let searchField = NSTextField()
     let contentArea = NSView()
     let hintLabel = NSTextField(labelWithString: "")
-    let primaryButton = NSButton()
-    let secondaryButton = NSButton()
     /// 页脚右下角的设置入口：常驻、不随模式隐藏
     let settingsButton = HoverLinkButton()
+    /// 页脚左侧拖动抓手：让"面板可以移动"变得可见
+    private let dragGrip = DragGripView()
 
     /// 收起态：搜索框与页脚折起来，只留计数栏 + 一行图标
     private(set) var isCollapsed = false
@@ -22,15 +20,10 @@ final class PanelView: NSView, NSTextFieldDelegate {
     var searchHeightConstraint: NSLayoutConstraint!
     var footerHeightConstraint: NSLayoutConstraint!
 
-    /// 面板只有一个页面：分区板
-    var mode: Mode = .tidy
-    var tidyDraft: [MenuBarItemInfo] = []
-    var currentResults: [AppInfo] = []
     /// 分区板跨栏过滤词（tidy 模式下搜索框的内容）
     var tidyQuery = ""
     var cancellables = Set<AnyCancellable>()
     var contentHeightNeeded: CGFloat = 200
-    weak var occupancyButton: NSButton?
     /// 分区板实例（tidy 模式），用于串接键盘焦点环
     weak var board: MenuBarBoard?
 
@@ -84,8 +77,6 @@ final class PanelView: NSView, NSTextFieldDelegate {
         searchField.placeholderString = "搜索应用，支持拼音首字母"
         searchField.setAccessibilityLabel("搜索应用")
         searchField.delegate = self
-        searchField.target = self
-        searchField.action = #selector(commit)
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchArea.addSubview(searchField)
 
@@ -126,15 +117,14 @@ final class PanelView: NSView, NSTextFieldDelegate {
         addSubview(footer)
         footerView = footer
 
+        dragGrip.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(dragGrip)
+
         hintLabel.font = Theme.font(.caption)
         hintLabel.textColor = Theme.tertiary
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
         footer.addSubview(hintLabel)
 
-        configure(button: primaryButton)
-        configure(button: secondaryButton)
-        footer.addSubview(primaryButton)
-        footer.addSubview(secondaryButton)
         configureSettingsButton()
         footer.addSubview(settingsButton)
 
@@ -161,26 +151,20 @@ final class PanelView: NSView, NSTextFieldDelegate {
             footer.bottomAnchor.constraint(equalTo: bottomAnchor),
             footerHeightConstraint,
 
-            hintLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: Theme.inset),
+            dragGrip.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: Theme.inset - 2),
+            dragGrip.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            dragGrip.widthAnchor.constraint(equalToConstant: 12),
+            dragGrip.heightAnchor.constraint(equalToConstant: 18),
+
+            hintLabel.leadingAnchor.constraint(equalTo: dragGrip.trailingAnchor, constant: 4),
             hintLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             hintLabel.trailingAnchor.constraint(lessThanOrEqualTo: settingsButton.leadingAnchor, constant: -8),
 
             settingsButton.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -Theme.inset),
             settingsButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             settingsButton.widthAnchor.constraint(equalToConstant: 20),
-            settingsButton.heightAnchor.constraint(equalToConstant: 20),
-
-            primaryButton.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -Theme.inset),
-            primaryButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-
-            secondaryButton.trailingAnchor.constraint(equalTo: primaryButton.leadingAnchor, constant: -8),
-            secondaryButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
+            settingsButton.heightAnchor.constraint(equalToConstant: 20)
         ])
-
-        primaryButton.target = self
-        primaryButton.action = #selector(primaryTapped)
-        secondaryButton.target = self
-        secondaryButton.action = #selector(secondaryTapped)
 
         // Tab 键循环：搜索框 → 分区板格子 → 次要按钮 → 主要按钮 → 回到搜索框
         // 分区板在 buildTidy 才创建，那里会把 board 插入搜索框与次要按钮之间
@@ -191,12 +175,11 @@ final class PanelView: NSView, NSTextFieldDelegate {
             object: searchField,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.searchField.stringValue != self.tidyQuery || self.mode == .main else { return }
+            guard let self, self.searchField.stringValue != self.tidyQuery else { return }
             self.handleFieldTextChanged()
         }
 
         searchField.nextKeyView = settingsButton
-        primaryButton.nextKeyView = settingsButton
         settingsButton.nextKeyView = searchField
     }
 
@@ -227,46 +210,12 @@ final class PanelView: NSView, NSTextFieldDelegate {
         NotificationCenter.default.post(name: .barToolsOpenSettings, object: nil)
     }
 
-    private func configure(button: NSButton) {
-        button.isBordered = false
-        button.font = Theme.font(12, .medium)
-        button.contentTintColor = Theme.secondary
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
-    }
-
     // MARK: - Store
 
     private func bindStore() {
-        store.$shelf.receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                // 收纳栏只在主模式出现；分区板是自己订阅数据的，这里重建纯属白闪
-                guard let self, self.mode == .main else { return }
-                self.refreshContent()
-            }
-            .store(in: &cancellables)
-
-        store.$catalog.receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, self.mode == .main, !self.searchField.stringValue.isEmpty else { return }
-                self.refreshContent()
-            }
-            .store(in: &cancellables)
-
-        store.$menuBarItems.receive(on: DispatchQueue.main)
-            .sink { [weak self] items in
-                guard let self else { return }
-                self.occupancyButton?.title = self.occupancyText()
-                self.tidyDraft = items
-                // 分区板自己是 menuBarItems 的订阅者，这里重建会白白重建一遍视图
-                guard self.mode != .tidy else { return }
-                self.refreshContent()
-            }
-            .store(in: &cancellables)
-
         store.$axTrusted.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard let self, self.mode == .tidy else { return }
+                guard let self else { return }
                 // 板上已经有内容就只刷新数据：每次授权状态抖动都重建，会白白多建一块板、多打一遍日志
                 if let board = self.board {
                     board.setNeedsReload()
@@ -292,17 +241,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
     private func refreshContent(animated: Bool = false) {
         contentArea.subviews.forEach { $0.removeFromSuperview() }
 
-        switch mode {
-        case .tidy:
-            buildTidy()
-        case .main:
-            let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if query.isEmpty {
-                buildShelf()
-            } else {
-                buildResults(query: query)
-            }
-        }
+        buildTidy()
         if animated { fadeInContent() }
         updateFooter()
         notifyHeight()
@@ -322,7 +261,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
     }
 
     private func notifyHeight() {
-        if isCollapsed, mode == .tidy {
+        if isCollapsed {
             desiredHeight = Theme.collapsedPanelHeight
             onHeightChange?(Theme.collapsedPanelHeight)
             return
@@ -333,88 +272,6 @@ final class PanelView: NSView, NSTextFieldDelegate {
         let height = min(Theme.height, max(320, searchH + footerH + CGFloat(separators) + contentHeightNeeded))
         desiredHeight = height
         onHeightChange?(height)
-    }
-
-    private func buildShelf() {
-        // 手动收藏的收纳栏为空时，直接铺出「已被收进面板」的那些 App，
-        // 打开面板就能看到收起了什么，不再是一页空态。
-        let manual = !store.shelf.isEmpty
-        let entries = manual ? store.shelf : store.collapsedShelfEntries()
-
-        installHeader(makeHeader(title: manual ? "收起的图标" : "已收起的 App",
-                                 count: entries.count,
-                                 trailing: manual ? "按住拖动排序" : nil))
-
-        guard !entries.isEmpty else {
-            contentHeightNeeded = 220
-            installEmptyState(
-                icon: "square.grid.2x2",
-                title: "还没有收起任何应用",
-                detail: "在「整理菜单栏」里勾选要收起的 App",
-                actionTitle: "去整理菜单栏",
-                action: { [weak self] in self?.showMode(.tidy) }
-            )
-            installOccupancyBar()
-            return
-        }
-
-        let cells = entries.map {
-            GridView.Cell(entry: $0, icon: IconCache.shared.icon(path: $0.path))
-        }
-        let grid = GridView()
-        grid.showsRemoveButton = manual
-        grid.setCells(cells)
-        grid.onSelect = { [weak self] entry in
-            self?.store.launch(path: entry.path)
-            closePanel()
-        }
-        if manual {
-            grid.onRemove = { [weak self] entry in self?.store.removeFromShelf(entry) }
-            grid.onReorder = { [weak self] from, to in
-                let target = to > from ? to + 1 : to
-                self?.store.moveShelf(from: IndexSet(integer: from), to: target)
-            }
-        }
-
-        installGrid(grid)
-        contentHeightNeeded = 34 + grid.contentHeight + 8 + 32
-    }
-
-    private func buildResults(query: String) {
-        currentResults = store.search(query)
-        installHeader(makeHeader(title: "搜索结果", count: currentResults.count,
-                                 trailing: currentResults.isEmpty ? nil : "⌘1–9 直选"))
-
-        guard !currentResults.isEmpty else {
-            contentHeightNeeded = 220
-            installEmptyState(
-                icon: "magnifyingglass",
-                title: "没有匹配的应用",
-                detail: store.isCatalogLoading ? "正在扫描应用目录…" : "试试完整名称或拼音首字母，清空返回菜单栏整理",
-                actionTitle: nil,
-                action: nil
-            )
-            return
-        }
-
-        let rows = currentResults.enumerated().map { index, app -> RowView in
-            let row = RowView(
-                icon: IconCache.shared.icon(path: app.path),
-                title: app.name,
-                subtitle: shortened(app.path),
-                accessory: makeResultAccessory(app: app, index: index)
-            )
-            row.onClick = { [weak self] in
-                self?.store.launch(path: app.path)
-                closePanel()
-            }
-            return row
-        }
-
-        contentHeightNeeded = 34 + CGFloat(rows.count) * Theme.rowStride + 8
-        let list = ReorderListView()
-        list.setRows(rows)
-        installList(list)
     }
 
     private func buildTidy() {
@@ -466,7 +323,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
         let bannerOffset: CGFloat = onboard ? 96 + 8 : 0
         contentHeightNeeded = board.requiredHeight + bannerOffset
         board.onContentHeightChange = { [weak self] height in
-            guard let self, self.mode == .tidy, self.board === board else { return }
+            guard let self, self.board === board else { return }
             self.contentHeightNeeded = height + bannerOffset
             if abs(self.desiredHeight - (height + bannerOffset + Theme.searchHeight + Theme.footerHeight + 2)) < 1 { return }
             self.notifyHeight()
@@ -474,7 +331,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
 
         // 把分区板格子插入 Tab 环：搜索框 → 格子 → 次要按钮
         searchField.nextKeyView = board.keyboardView
-        board.keyboardView.nextKeyView = secondaryButton
+        board.keyboardView.nextKeyView = settingsButton
     }
 
     /// 首启引导横幅：授权后还没收起过任何 App 时出现一次，关闭或首次收起后不再显示
@@ -550,86 +407,47 @@ final class PanelView: NSView, NSTextFieldDelegate {
             hintLabel.stringValue = store.toast
             hintLabel.textColor = Theme.secondary
         } else {
-            if mode == .tidy {
-                hintLabel.stringValue = "点按打开 · 拖动切换分组 · \(ShortcutString.string(store.toggleMenuBarBinding)) 收起"
-            } else if store.shelf.isEmpty {
-                hintLabel.stringValue = "点图标打开 · 在「整理菜单栏」里改收起名单"
-            } else {
-                hintLabel.stringValue = "↵ 打开 · ⌘↵ 加入收纳栏"
-            }
+            hintLabel.stringValue = "点按打开 · 拖动切换分组 · \(ShortcutString.string(store.toggleMenuBarBinding)) 收起"
             hintLabel.textColor = Theme.tertiary
         }
-
-        // 单页面板：不显示「返回 / 整理菜单栏」
-        secondaryButton.isHidden = true
-        primaryButton.isHidden = true
-        primaryButton.isEnabled = true
     }
 
     // MARK: - Actions
-
-    @objc private func primaryTapped() {
-        switch mode {
-        case .main:
-            mode = .tidy
-            store.scanMenuBarIfStale(3)
-            tidyDraft = store.menuBarItems
-            refreshContent()
-        case .tidy:
-            break
-        }
-    }
-
-    @objc private func secondaryTapped() {
-        mode = .main
-        refreshContent()
-    }
-
-    @objc func commit() {
-        guard mode == .main, let first = currentResults.first else { return }
-        _ = first
-        if NSEvent.modifierFlags.contains(.command) {
-            store.addToShelf(first)
-            searchField.stringValue = ""
-            refreshContent()
-            return
-        }
-        store.launch(path: first.path)
-        closePanel()
-    }
 
     func controlTextDidChange(_ obj: Notification) {
         handleFieldTextChanged()
     }
 
+    /// Esc 的第一优先级：组字交给输入法自己取消，其次清空搜索词，最后才关面板
+    @discardableResult
+    func clearSearchIfNeeded() -> Bool {
+        guard !isCollapsed, !searchField.stringValue.isEmpty else { return false }
+        searchField.stringValue = ""
+        handleFieldTextChanged()
+        return true
+    }
+
     private func handleFieldTextChanged() {
+        // 分区板内跨栏过滤：只把词交给板子，别整页重建——
+        // refreshContent 会删掉 board 再新建一个，滚动位置和键盘选中跟着一起丢
         let text = searchField.stringValue
-        if mode == .tidy {
-            // 分区板内跨栏过滤：只把词交给板子，别整页重建——
-            // refreshContent 会删掉 board 再新建一个，滚动位置和键盘选中跟着一起丢
-            tidyQuery = text
-            if let board {
-                board.filterQuery = text
-                notifyHeight()
-            } else {
-                refreshContent()
-            }
-            return
+        tidyQuery = text
+        if let board {
+            board.filterQuery = text
+            notifyHeight()
+        } else {
+            refreshContent()
         }
-        // main 模式（启动墙 / 全目录搜索）：清空则回到分区板
-        if mode == .main, text.isEmpty {
-            tidyQuery = ""
-            mode = .tidy
-        }
-        refreshContent()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            closePanel()
-            return true
-        }
-        return false
+        guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        // 输入法正在组字：这次 Esc 属于候选词，交给输入法自己取消，不能顺手关面板
+        if textView.hasMarkedText() { return false }
+        // 搜索框有内容时先清空；再按一次 Esc 才关面板
+        if clearSearchIfNeeded() { return true }
+        closePanel()
+        return true
     }
 
 
@@ -668,21 +486,14 @@ final class PanelView: NSView, NSTextFieldDelegate {
         }
     }
 
-    func showMode(_ newMode: Mode) {
+    /// 面板只有一个页面：打开时清空上一轮的搜索词，保留已有板子时只刷新数据，避免白闪
+    func showTidy() {
         store.scanMenuBarIfStale()
-        if newMode == .tidy {
-            // 清空搜索必须两头一起清：只改输入框/本地字段，分区板还挂着上一轮的过滤词，
-            // 重新打开面板会看到一块被筛空的板（只剩空态）
-            searchField.stringValue = ""
-            tidyQuery = ""
-            board?.filterQuery = ""
-            store.scanMenuBarIfStale(3)
-            tidyDraft = store.menuBarItems
-        }
-        // 已经是同一个模式就别整页重建：面板每次打开都重建会白闪一下
-        let alreadyBuilt = mode == newMode && !contentArea.subviews.isEmpty
-        mode = newMode
-        if alreadyBuilt {
+        searchField.stringValue = ""
+        tidyQuery = ""
+        board?.filterQuery = ""
+        store.scanMenuBarIfStale(3)
+        if !contentArea.subviews.isEmpty {
             board?.reload()
             updateFooter()
             notifyHeight()
@@ -692,7 +503,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
     }
 
     func resetToMain() {
-        showMode(.tidy)
+        showTidy()
     }
 
     // MARK: - 收起态
@@ -702,7 +513,7 @@ final class PanelView: NSView, NSTextFieldDelegate {
     }
 
     func setCollapsed(_ collapsed: Bool) {
-        guard mode == .tidy, collapsed != isCollapsed else { return }
+        guard collapsed != isCollapsed else { return }
         isCollapsed = collapsed
         board?.setCollapsed(collapsed)
         applyChrome()

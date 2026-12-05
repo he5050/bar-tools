@@ -32,7 +32,8 @@ enum MenuBarControls {
     }
 
     static func isControllable(systemIndex index: Int) -> Bool {
-        isControllable(entryID: "sys:\(index)")
+        if index < 100, !SystemMenuBarCatalog.indexMappingVerified { return false }
+        return isControllable(entryID: "sys:\(index)")
     }
 
     static func isControllable(bundleID: String) -> Bool {

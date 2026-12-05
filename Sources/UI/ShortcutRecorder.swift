@@ -35,7 +35,7 @@ enum ShortcutString {
 final class KeyRecorder: NSControl {
     /// 捕获到新绑定后回调
     var onChange: ((KeyBinding) -> Void)?
-    /// 录到了不可用的组合（没有任何 ⌃/⌥/⌘ 修饰键）：交回上层提示，不提交
+    /// 录到了不安全的组合（没有 ⌃ 或 ⌥）：交回上层提示，不提交
     var onInvalid: ((String) -> Void)?
 
     private var binding: KeyBinding
@@ -100,10 +100,11 @@ final class KeyRecorder: NSControl {
               !chars.isEmpty,
               chars.first?.isLetter == true || chars.first?.isNumber == true else { return }
         let mods = KeyBinding.carbonModifiers(from: event.modifierFlags)
-        // 必须带 ⌃ / ⌥ / ⌘：注册成单独的字母键会把这个键在系统范围内吃掉，
-        // 用户在哪儿打字都打不出这个字母
-        guard mods & UInt32(controlKey) != 0 || mods & UInt32(optionKey) != 0 || mods & UInt32(cmdKey) != 0 else {
-            onInvalid?("快捷键需要带上 ⌃ / ⌥ / ⌘")
+        // 必须带 ⌃ 或 ⌥：只带 ⌘ 的 ⌘C、⌘Q、⌘W 同样会被全局抢占，
+        // 让所有 App 的复制、退出、关窗失效；单独的字母键更不能注册。
+        let safeModifiers = UInt32(controlKey) | UInt32(optionKey)
+        guard mods & safeModifiers != 0 else {
+            onInvalid?("快捷键需要带上 ⌃ 或 ⌥，避免占用 ⌘C / ⌘Q 等系统组合")
             return
         }
         let binding = KeyBinding(keyCode: UInt32(event.keyCode), modifiers: mods)

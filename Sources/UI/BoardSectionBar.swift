@@ -75,16 +75,29 @@ final class BoardSectionBar: NSView {
         button.applyBase()
     }
 
-    /// 只更新数字与高亮，不重建视图
-    func update(hiddenCount: Int, visibleCount: Int) {
+    /// 只更新数字与高亮，不重建视图。
+    /// 过滤态显示「命中/总数」，并禁用批量动作：按钮动作是全量集合，不能让它看起来只处理筛选结果。
+    func update(hiddenCount: Int, visibleCount: Int,
+                totalHidden: Int, totalVisible: Int, filtering: Bool) {
         self.hiddenCount = hiddenCount
         self.visibleCount = visibleCount
-        // 摘要栏用状态词而不是位置词：隐藏 = 被收进面板，显示 = 还在菜单栏
-        hiddenLabel.stringValue = "隐藏 \(hiddenCount)"
-        visibleLabel.stringValue = "显示 \(visibleCount)"
-        // 空段时对应动作没有意义：降灰并禁用，避免点了没反应
-        collapseButton.isEnabled = visibleCount > 0
-        expandButton.isEnabled = hiddenCount > 0
+        if filtering {
+            hiddenLabel.stringValue = "隐藏 \(hiddenCount)/\(totalHidden)"
+            visibleLabel.stringValue = "显示 \(visibleCount)/\(totalVisible)"
+        } else {
+            // 摘要栏用状态词而不是位置词：隐藏 = 被收进面板，显示 = 还在菜单栏
+            hiddenLabel.stringValue = "隐藏 \(hiddenCount)"
+            visibleLabel.stringValue = "显示 \(visibleCount)"
+        }
+        // 空段时对应动作没有意义；过滤时批量动作会作用于全量集合，必须禁用
+        collapseButton.isEnabled = !filtering && visibleCount > 0
+        expandButton.isEnabled = !filtering && hiddenCount > 0
+        collapseButton.setAccessibilityHelp(filtering
+            ? "搜索时不能批量隐藏，请先清空搜索"
+            : "把菜单栏上所有第三方图标全部隐藏")
+        expandButton.setAccessibilityHelp(filtering
+            ? "搜索时不能批量显示，请先清空搜索"
+            : "把面板里所有图标放回菜单栏")
         collapseButton.applyBase()
         expandButton.applyBase()
         applyStyle()

@@ -19,6 +19,7 @@ final class SettingsController: NSWindowController {
     private var stateRefreshers: [(button: NSButton, value: () -> Bool)] = []
     private var keyObserver: NSObjectProtocol?
     private var defaultsObserver: NSObjectProtocol?
+    private var hasPositionedWindow = false
 
     /// 快捷键改完后回调，由 AppDelegate 重新注册全局热键
     var onHotKeysChanged: (() -> Void)?
@@ -48,9 +49,13 @@ final class SettingsController: NSWindowController {
 
     func show() {
         if window == nil { buildWindow() }
+        if !hasPositionedWindow, let window {
+            // 只第一次定位；之后保留用户挪过的位置。跨启动用 frame autosave。
+            if !window.setFrameUsingName("BarToolsSettings") { window.center() }
+            hasPositionedWindow = true
+        }
         refreshIgnoredAppPicker()
         refreshStates()
-        window?.center()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -66,6 +71,7 @@ final class SettingsController: NSWindowController {
         )
         window.title = "设置"
         window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("BarToolsSettings")
 
         let root = NSStackView()
         root.orientation = .vertical
@@ -116,7 +122,11 @@ final class SettingsController: NSWindowController {
         box.addArrangedSubview(checkRow(
             title: "开机时自动启动 BarTools",
             state: { self.store.launchAtLogin },
-            toggle: { self.store.launchAtLogin = $0 }
+            toggle: { [weak self] on in
+                self?.store.launchAtLogin = on
+                // 写 plist / launchctl 可能失败：立即按真实状态回填，别让勾选框停在假成功
+                DispatchQueue.main.async { self?.refreshStates() }
+            }
         ))
         box.addArrangedSubview(checkRow(
             title: "面板失去焦点后自动关闭",
@@ -337,14 +347,18 @@ final class SettingsController: NSWindowController {
     }
 
     @objc private func exportBackup() {
-        guard let data = store.backupData() else { return }
+        guard let window else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         let stamp = Self.backupStamp()
         panel.nameFieldStringValue = "BarTools备份-\(stamp).json"
         panel.title = "导出 BarTools 配置备份"
-        panel.beginSheetModal(for: window!) { [weak self] response in
+        panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
+            guard let data = self?.store.backupData() else {
+                self?.showImportResult(false, message: "导出失败：无法生成备份")
+                return
+            }
             do { try data.write(to: url, options: .atomic) } catch {
                 self?.showImportResult(false, message: "导出失败")
             }
@@ -352,24 +366,53 @@ final class SettingsController: NSWindowController {
     }
 
     @objc private func importBackup() {
+        guard let window else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.title = "选择 BarTools 备份文件"
-        panel.beginSheetModal(for: window!) { [weak self] response in
-            guard response == .OK, let url = panel.url,
-                  let data = try? Data(contentsOf: url) else { return }
-            do {
-                try self?.store.restoreBackup(data: data)
-                self?.onHotKeysChanged?()
-                self?.applyHotKeyBindings(open: self?.store.openPanelBinding ?? .default,
-                                          toggle: self?.store.toggleMenuBarBinding ?? .defaultToggle)
-                self?.refreshStates()
-                self?.showImportResult(true, message: "已恢复备份配置")
-            } catch {
-                self?.showImportResult(false, message: "备份文件格式不正确")
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            // 先看文件大小再读：2MB 上限之外的文件不进入主线程内存
+            guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
+                self?.showImportResult(false, message: "无法读取备份文件")
+                return
             }
+            if size > 2_000_000 {
+                self?.showImportResult(false, message: "备份文件超过 2MB，已取消")
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+                    DispatchQueue.main.async {
+                        self?.showImportResult(false, message: "无法读取备份文件")
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self?.applyImportedBackup(data)
+                }
+            }
+        }
+    }
+
+    private func applyImportedBackup(_ data: Data) {
+        do {
+            try store.restoreBackup(data: data)
+            onHotKeysChanged?()
+            applyHotKeyBindings(open: store.openPanelBinding, toggle: store.toggleMenuBarBinding)
+            refreshStates()
+            showImportResult(true, message: "已恢复备份配置")
+        } catch let error as BackupError {
+            switch error {
+            case .tooLarge: showImportResult(false, message: "备份文件超过 2MB，已取消")
+            case .tooManyItems: showImportResult(false, message: "备份条目数量异常，已取消")
+            case .unsafeHotkey: showImportResult(false, message: "备份里的快捷键不安全，已取消")
+            case .invalidFormat: showImportResult(false, message: "备份文件格式不正确")
+            }
+        } catch {
+            showImportResult(false, message: "备份文件格式不正确")
         }
     }
 

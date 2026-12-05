@@ -180,6 +180,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reregisterHotKeys(userInitiated: Bool = false) {
         let openBinding = Store.shared.openPanelBinding
         let toggleBinding = Store.shared.toggleMenuBarBinding
+        guard openBinding.isSafeGlobal, toggleBinding.isSafeGlobal else {
+            hotKey.unregister()
+            collapseKey.unregister()
+            statusBar?.setShortcutsHealthy(false)
+            Store.shared.showToast("快捷键需要带 ⌃ 或 ⌥，已停用不安全的组合")
+            return
+        }
         let statusOpen = registerOpen(openBinding)
         let statusToggle = registerToggle(toggleBinding)
         guard statusOpen == noErr, statusToggle == noErr else {

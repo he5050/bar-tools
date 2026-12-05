@@ -44,6 +44,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible else { return event }
             if event.keyCode == 53 { // Esc
+                // 中文输入法正在组字时，Esc 是"取消候选"，不能把面板一起关掉
+                if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() {
+                    return event
+                }
+                // 有搜索词时先清空，符合 macOS 搜索框习惯；再按一次才关面板
+                if self.panelView?.clearSearchIfNeeded() == true { return nil }
                 self.hide(reason: "esc")
                 return nil
             }
@@ -221,7 +227,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if hoverOpened { startHoverWatch() }
         btlog("panel.show frame=\(panel.frame) anchor=\(anchor.map { "\($0)" } ?? "nil") visible=\(panel.isVisible) active=\(NSApp.isActive) hover=\(!activateApp)")
 
-        panelView?.showMode(.tidy)   // 单页面板：打开即是分区板
+        panelView?.showTidy()   // 单页面板：打开即是分区板
         // 只有"用户主动打开"才把焦点放进搜索框；悬停打开不抢键盘
         if activateApp { panelView?.focusSearchOnOpen() }
         store.scanMenuBarIfStale(1)  // 打开面板就要看到「此刻真实的菜单栏」，闸门压到 1s
@@ -255,7 +261,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func showTidy() {
-        panelView?.showMode(.tidy)
+        panelView?.showTidy()
     }
 
     func hide(userInitiated: Bool = false, reason: String = "manual") {
@@ -330,15 +336,15 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private var refreshTimer: Timer?
 
-    /// 面板开着的时候每 2.5s 增量扫一次：在别的 App 设置里刚开启的菜单栏图标，
+    /// 面板开着的时候每 5s 增量扫一次：在别的 App 设置里刚开启的菜单栏图标，
     /// 不用关掉面板重开就能进来（扫描内部有防重入与时间闸）
     private func startMenuBarRefresh() {
         guard refreshTimer == nil else { return }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            // 面板开着就一直按 2.5s 扫：先前"没变化就隔轮"的省电策略会让图标增减
-            // 多拖一轮（最长 5s + 扫描耗时），用户看到的就是"点了没反应、图标不刷新"
-            self.store.scanMenuBarIfStale(2)
+            // 一次全量 AX 扫描实测 300ms；App 启停已有 2s 轮询和启动补扫，
+            // 面板保底从 2.5s 降到 5s，避免面板打开期间持续占用 10%+ 的扫描时间。
+            self.store.scanMenuBarIfStale(4)
         }
     }
 
@@ -417,6 +423,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// show / resize 里自己改 frame 不该被当成"用户摆了位置"
     private var programmaticFrameChange = false
+    private var pendingFrameSave: DispatchWorkItem?
 
     func windowDidMove(_ notification: Notification) {
         panelView?.refreshAccessibilityFrames()
@@ -424,9 +431,18 @@ final class PanelController: NSObject, NSWindowDelegate {
         // 高度变化/显示时的动画也会触发 didMove；只有鼠标按着拖才算用户摆了位置
         guard NSEvent.pressedMouseButtons & 0x1 != 0 else { return }
         guard store.rememberPanelFrame else { return }
-        rememberedFrame = panel.frame
+        // 拖动时 windowDidMove 每个事件都来；落盘和日志去抖到 0.35s，
+        // 避免一次拖动写几十次 UserDefaults、刷几十行日志
         UserDefaults.standard.set(true, forKey: "panelFramePinned")
-        btlog("panel moved frame=\(panel.frame)")
+        pendingFrameSave?.cancel()
+        let frame = panel.frame
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.rememberedFrame = frame
+            btlog("panel moved frame=\(frame)")
+        }
+        pendingFrameSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     func windowDidResignKey(_ notification: Notification) {

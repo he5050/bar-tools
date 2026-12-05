@@ -17,6 +17,12 @@ struct KeyBinding: Codable, Equatable {
         modifiers: UInt32(controlKey | optionKey)
     )
 
+    /// 全局热键必须带 ⌃ 或 ⌥。只带 ⌘ 的 ⌘C/⌘Q/⌘W 会被 Carbon 当成全局热键抢占，
+    /// 让所有 App 的复制、退出、关窗失效；导入备份时也用它做安全闸。
+    var isSafeGlobal: Bool {
+        modifiers & (UInt32(controlKey) | UInt32(optionKey)) != 0
+    }
+
     /// 把 NSEvent 的修饰键标志换算成 Carbon modifiers
     static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
         var mod: UInt32 = 0
@@ -116,6 +122,11 @@ final class HotKeyManager {
     /// `noErr` 成功；`eventHotKeyExistsErr` 表示已被其他进程占用。
     @discardableResult
     func register(_ binding: KeyBinding, action: @escaping () -> Void) -> OSStatus {
+        // 最后一道闸：无论调用方是谁，都不允许把 ⌘C / ⌘Q 这类单 ⌘ 组合注册成全局热键
+        guard binding.isSafeGlobal else {
+            btlog("register rejected unsafe key=\(binding.keyCode) mod=\(binding.modifiers)")
+            return OSStatus(paramErr)
+        }
         unregister()
         self.action = action
 

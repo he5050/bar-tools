@@ -20,6 +20,12 @@ enum SystemMenuBarCatalog {
         Item(index: 8, name: "控制中心", symbol: "switch.2")
     ]
 
+    /// 索引含义是逐项实测出来的；只在验证过的 macOS 版本上允许隐藏，避免系统更新后藏错图标
+    static var indexMappingVerified: Bool {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.majorVersion == 27 && v.minorVersion == 2
+    }
+
     /// 系统项 + 走偏好域开关的那几项（索引 100+）
     static var allItems: [Item] {
         items + MenuBarExtras.all.map { Item(index: $0.index, name: $0.name, symbol: $0.symbol) }

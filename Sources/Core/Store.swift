@@ -104,8 +104,12 @@ final class Store: ObservableObject {
     private static func loadBinding(_ key: String, fallback: KeyBinding) -> KeyBinding {
         guard let dict = UserDefaults.standard.dictionary(forKey: key),
               let code = dict["keyCode"] as? Int,
-              let mod = dict["modifiers"] as? Int else { return fallback }
-        return KeyBinding(keyCode: UInt32(code), modifiers: UInt32(mod))
+              let mod = dict["modifiers"] as? Int,
+              code >= 0, code <= Int(UInt32.max),
+              mod >= 0, mod <= Int(UInt32.max) else { return fallback }
+        let binding = KeyBinding(keyCode: UInt32(code), modifiers: UInt32(mod))
+        // 外部改偏好/旧版本可能留下 ⌘C、⌘Q 这类单 ⌘ 组合；加载时退回默认，避免启动即抢键
+        return binding.isSafeGlobal ? binding : fallback
     }
 
     private static func saveBinding(_ key: String, _ binding: KeyBinding) {
@@ -123,50 +127,90 @@ final class Store: ObservableObject {
             .appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "com.tools.bartools").plist")
     }
 
-    /// 开机是否自动启动（以 LaunchAgent plist 是否存在为准）
+    private var currentExecutablePath: String {
+        Bundle.main.executableURL?.path
+            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/BarTools").path
+    }
+
+    /// 开机自启不仅看 plist 是否存在，还要确认 ProgramArguments 仍指向当前 App。
+    /// App 被移动、改名或走 App Translocation 后，旧 plist 会变成"勾着但不自启"。
     var launchAtLogin: Bool {
-        get { FileManager.default.fileExists(atPath: agentPlistURL.path) }
+        get {
+            guard FileManager.default.fileExists(atPath: agentPlistURL.path),
+                  FileManager.default.fileExists(atPath: currentExecutablePath),
+                  let dict = NSDictionary(contentsOf: agentPlistURL),
+                  let args = dict["ProgramArguments"] as? [String],
+                  args.first == currentExecutablePath else { return false }
+            return true
+        }
         set { newValue ? enableLaunchAtLogin() : disableLaunchAtLogin() }
     }
 
     private func enableLaunchAtLogin() {
-        // 用当前进程的真实路径：写死 /Applications 的话，从 build/ 或 ~/Applications 启动时
-        // 勾上"开机自启"，重启后 launchd 找不到可执行文件
-        let appPath = Bundle.main.executableURL?.path
-            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/BarTools").path
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key><string>\(Bundle.main.bundleIdentifier ?? "com.tools.bartools")</string>
-            <key>ProgramArguments</key>
-            <array><string>\(appPath)</string><string>--agent</string></array>
-            <key>RunAtLoad</key><true/>
-            <key>KeepAlive</key>
-            <dict><key>SuccessfulExit</key><false/></dict>
-            <key>ProcessType</key><string>Interactive</string>
-        </dict>
-        </plist>
-        """
-        try? FileManager.default.createDirectory(
-            at: agentPlistURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? plist.write(to: agentPlistURL, atomically: true, encoding: .utf8)
-        launchctl("bootstrap", "gui/\(getuid())", agentPlistURL.path)
+        let label = Bundle.main.bundleIdentifier ?? "com.tools.bartools"
+        // 用 PropertyListSerialization 生成 plist：路径里出现 &、<、> 也不会拼出非法 XML
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [currentExecutablePath, "--agent"],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ProcessType": "Interactive"
+        ]
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: .xml,
+            options: 0
+        ) else {
+            btlog("launchAtLogin plist encode failed")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: agentPlistURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: agentPlistURL, options: .atomic)
+        } catch {
+            btlog("launchAtLogin write failed: \(error.localizedDescription)")
+            return
+        }
+        let status = launchctl("bootstrap", "gui/\(getuid())", agentPlistURL.path)
+        // 已加载时 bootstrap 可能返回非 0；plist 本身已更新，下次登录会按新路径启动
+        if status != 0 { btlog("launchctl bootstrap status=\(status)") }
     }
 
     private func disableLaunchAtLogin() {
-        launchctl("bootout", "gui/\(getuid())/\(Bundle.main.bundleIdentifier ?? "com.tools.bartools")")
-        try? FileManager.default.removeItem(at: agentPlistURL)
+        let label = Bundle.main.bundleIdentifier ?? "com.tools.bartools"
+        // 当前进程如果是这个 LaunchAgent 拉起的，bootout 会把它自己 SIGTERM 掉。
+        // 用户只是取消“开机自启”，不该把正在用的 App 关掉；删 plist 后下次登录不再加载。
+        if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != label {
+            let status = launchctl("bootout", "gui/\(getuid())/\(label)")
+            if status != 0 { btlog("launchctl bootout status=\(status)") }
+        } else {
+            btlog("launchAtLogin skip bootout for current agent")
+        }
+        do {
+            try FileManager.default.removeItem(at: agentPlistURL)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // 本来就没开
+        } catch {
+            btlog("launchAtLogin remove failed: \(error.localizedDescription)")
+        }
     }
 
-    private func launchctl(_ args: String...) {
+    @discardableResult
+    private func launchctl(_ args: String...) -> Int32 {
         let p = Process()
-        p.launchPath = "/bin/launchctl"
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/launchctl")
         p.arguments = args
-        try? p.run()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        } catch {
+            btlog("launchctl \(args.first ?? "") failed: \(error.localizedDescription)")
+            return -1
+        }
     }
 
     private var toastWorkItem: DispatchWorkItem?
@@ -178,8 +222,8 @@ final class Store: ObservableObject {
 
     init() {
         // 菜单栏图标的增减几乎都来自 App 启停。NSWorkspace 的启停通知在 macOS 上
-        // 并不可靠（实测收不到），所以自己盯"运行中的 App 集合"：一秒半比一次，
-        // 集合变了就补扫，比等面板 2.5s 轮询更跟手，开销只是枚举进程列表
+        // 并不可靠（实测收不到），所以自己盯"运行中的 App 集合"：2s 比一次，
+        // 集合变了就补扫，比等面板轮询更跟手，开销只是枚举进程列表
         startAppLifeWatch()
     }
 
@@ -206,7 +250,7 @@ final class Store: ObservableObject {
 
     private func startAppLifeWatch() {
         lastRunningApps = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
             guard now != self.lastRunningApps else { return }
@@ -217,9 +261,9 @@ final class Store: ObservableObject {
             self.runningAppRevision += 1
             // 顺手刷一次"已安装 App"清单：刚装好的 App 要进白名单，否则它的图标会被系统拒掉
             self.syncHiderSoon()
-            // 新起的 App 要过一会儿才把 NSStatusItem 挂到菜单栏上（实测 1~4s 都有），
-            // 所以按 0.7/2/4s 补扫几次；退出的用进程判断，扫一次就够
-            self.scanMenuBarLater(appeared.isEmpty ? [0.2] : [0.7, 2.0, 4.0])
+            // 新起的 App 要过一会儿才把 NSStatusItem 挂到菜单栏上（实测 1~4s 都有）。
+            // 0.8s + 2.5s 两次足够覆盖首帧；之前三次全量扫描把 App 启动时的 AX 开销放大了
+            self.scanMenuBarLater(appeared.isEmpty ? [0.2] : [0.8, 2.5])
         }
         RunLoop.main.add(timer, forMode: .common)
         appLifeTimer = timer
@@ -456,9 +500,18 @@ final class Store: ObservableObject {
             showToast("当前系统不支持按 App 隐藏")
             return
         }
+        let previous = hiddenApps
         if hidden { hiddenApps.insert(bundleID); markOnboarded() } else { hiddenApps.remove(bundleID) }
         persistHidden()
-        applyHider()
+        let applied = applyHider()
+        if hidden, !applied, !hiddenApps.isEmpty {
+            // 白名单断言没有真正建立：把名单退回去，别让面板写着"已隐藏"、菜单栏却还在
+            hiddenApps = previous
+            persistHidden()
+            _ = applyHider()
+            showToast("隐藏失败，系统没有接受这组图标")
+            return
+        }
         let appName = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.localizedName
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?
                 .deletingPathExtension().lastPathComponent
@@ -468,13 +521,26 @@ final class Store: ObservableObject {
 
     /// 把某个系统图标收进面板（或放回菜单栏）
     func setSystemItemHidden(_ index: Int, hidden: Bool) {
+        if index < 100, !SystemMenuBarCatalog.indexMappingVerified {
+            showToast("当前 macOS 版本未验证系统图标索引，已停用")
+            return
+        }
         guard MenuBarControls.isControllable(systemIndex: index) else {
             showToast("当前系统不支持隐藏系统图标")
             return
         }
+        let previous = hiddenSystemItems
         if hidden { hiddenSystemItems.insert(index); markOnboarded() } else { hiddenSystemItems.remove(index) }
         persistHidden()
-        applyHider()
+        let applied = applyHider()
+        // 100+ 是偏好项，不依赖白名单断言；0...8 系统索引才需要断言成功
+        if hidden, index < 100, !applied, !hiddenSystemItems.isEmpty {
+            hiddenSystemItems = previous
+            persistHidden()
+            _ = applyHider()
+            showToast("隐藏失败，系统没有接受这组图标")
+            return
+        }
         let name = SystemMenuBarCatalog.item(for: index)?.name ?? "系统图标"
         showToast(hidden ? "\(name) 已隐藏" : "\(name) 已显示")
     }
@@ -492,9 +558,16 @@ final class Store: ObservableObject {
                 self.showToast("没找到可收起的图标")
                 return
             }
+            let previous = self.hiddenApps
             self.hiddenApps.formUnion(ids)
             self.persistHidden()
-            self.applyHider()
+            if !self.applyHider() {
+                self.hiddenApps = previous
+                self.persistHidden()
+                _ = self.applyHider()
+                self.showToast("收起失败，系统没有接受这组图标")
+                return
+            }
             self.showToast("已收起 \(ids.count) 个图标")
         }
     }
@@ -533,8 +606,9 @@ final class Store: ObservableObject {
                 showToast("先把图标收进面板，再来一键收起")
                 return
             }
-            menuBarCollapsed = MenuBarHider.shared.collapse(hiding: hiddenApps, systemItems: hiddenSystemItems)
-            showToast("菜单栏已收起")
+            let applied = MenuBarHider.shared.collapse(hiding: hiddenApps, systemItems: hiddenSystemItems)
+            menuBarCollapsed = applied
+            showToast(applied ? "菜单栏已收起" : "收起失败，系统没有接受这组图标")
         } else {
             MenuBarHider.shared.expand()
             menuBarCollapsed = false
@@ -546,9 +620,11 @@ final class Store: ObservableObject {
         setMenuBarCollapsed(!menuBarCollapsed)
     }
 
-    private func applyHider() {
+    @discardableResult
+    func applyHider() -> Bool {
         // 四类图标的唯一写入入口，分支都在 MenuBarControls 里
         menuBarCollapsed = MenuBarControls.apply(hiddenApps: hiddenApps, hiddenSystemItems: hiddenSystemItems)
+        return menuBarCollapsed
     }
 
     // MARK: - Launch
@@ -719,12 +795,6 @@ final class Store: ObservableObject {
         let trusted = AXIsProcessTrusted()
         if axTrusted != trusted { axTrusted = trusted }
     }
-
-    func requestAccessibility() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        axTrusted = AXIsProcessTrustedWithOptions(options)
-    }
-
     // MARK: - Toast
 
     func showToast(_ message: String) {
@@ -733,95 +803,5 @@ final class Store: ObservableObject {
         let work = DispatchWorkItem { [weak self] in self?.toast = "" }
         toastWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
-    }
-
-    // MARK: - 备份 / 恢复
-
-    /// 导出当前全部配置（隐藏名单、忽略名单、收纳栏、偏好、快捷键）为一份 JSON
-    func backupData() -> Data? {
-        let hidden: [String: Any] = [
-            "apps": Array(hiddenApps).sorted(),
-            "systemItems": Array(hiddenSystemItems).sorted(),
-            "ignored": Array(ignoredApps).sorted()
-        ]
-        let prefs: [String: Any] = [
-            "hoverOpen": hoverOpen,
-            "hoverDelay": hoverDelay,
-            "closeOnResign": closeOnResign,
-            "rememberPanelFrame": rememberPanelFrame,
-            "searchEnabled": searchEnabled,
-            "boardOrder": boardOrder,
-            "openPanelKey": bindingDict(openPanelBinding),
-            "toggleMenuBarKey": bindingDict(toggleMenuBarBinding)
-        ]
-        let shelfJSON: Any = (try? JSONEncoder().encode(shelf))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-        let dict: [String: Any] = [
-            "version": 1,
-            "exportedAt": ISO8601DateFormatter().string(from: Date()),
-            "hidden": hidden,
-            "shelf": shelfJSON,
-            "preferences": prefs
-        ]
-        return try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted)
-    }
-
-    /// 从备份 JSON 恢复配置；格式不符或字段缺失会抛出错误，不改动现有数据
-    func restoreBackup(data: Data) throws {
-        // Decode the full document before touching state, preferences, or menu bar assertions.
-        let backup = try BackupDocument.decode(data)
-
-        hiddenApps = Set(backup.hidden.apps)
-        hiddenSystemItems = Set(backup.hidden.systemItems)
-        ignoredApps = Set(backup.hidden.ignored ?? [])
-        shelf = backup.shelf
-            .map { ShelfEntry(path: $0.path, name: $0.name) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-
-        let prefs = backup.preferences
-        hoverOpen = prefs.hoverOpen
-        hoverDelay = prefs.hoverDelay
-        closeOnResign = prefs.closeOnResign
-        rememberPanelFrame = prefs.rememberPanelFrame
-        searchEnabled = prefs.searchEnabled
-        // 去重：重复 id 会让面板排序时的字典初始化直接崩溃（外部编辑/合并过的备份很容易带重复）
-        var seen = Set<String>()
-        let clean = prefs.boardOrder.filter { seen.insert($0).inserted }
-        boardOrder = clean
-        saveBoardOrder(clean)
-        openPanelBinding = KeyBinding(keyCode: prefs.openPanelKey.keyCode, modifiers: prefs.openPanelKey.modifiers)
-        toggleMenuBarBinding = KeyBinding(keyCode: prefs.toggleMenuBarKey.keyCode,
-                                          modifiers: prefs.toggleMenuBarKey.modifiers)
-
-        persistHidden()
-        persist()
-        applyHider()
-    }
-
-    private func bindingDict(_ binding: KeyBinding) -> [String: Int] {
-        ["keyCode": Int(binding.keyCode), "modifiers": Int(binding.modifiers)]
-    }
-}
-
-// MARK: - 调试辅助（仅内存，不落盘）
-
-extension Store {
-    func debugPrefillShelf() {
-        guard shelf.isEmpty else { return }
-        let picks = [
-            "/System/Applications/Utilities/Terminal.app",
-            "/Applications/Google Chrome.app",
-            "/Applications/Visual Studio Code.app",
-            "/System/Applications/Notes.app",
-            "/System/Applications/Utilities/Activity Monitor.app",
-            "/Applications/Alacritty.app"
-        ]
-        shelf = picks
-            .filter { FileManager.default.fileExists(atPath: $0) }
-            .map { path in
-                let name = (Bundle(path: path)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                    ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-                return ShelfEntry(path: path, name: name)
-            }
     }
 }
