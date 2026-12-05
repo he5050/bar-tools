@@ -69,8 +69,10 @@ jobs:
           if [ ! -s release_body.md ]; then
             echo "本版本未在 CHANGELOG.md 中登记。" > release_body.md
           fi
-          PREV=$(git ls-remote --tags --refs origin "v*" | awk -F/ '{print $NF}' \
-            | grep -vx "$GITHUB_REF_NAME" | sort -V | tail -1)
+          # 取上一个 tag 只为拼对比链接；仓库是私有时 ls-remote 可能失败，
+          # 让它静默失败（|| true），别把发版步骤带崩
+          PREV=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs origin "v*" 2>/dev/null \
+            | awk -F/ '{print $NF}' | grep -vx "$GITHUB_REF_NAME" | sort -V | tail -1 || true)
           if [ -n "$PREV" ]; then
             printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
               "$GITHUB_REPOSITORY" "$PREV" "$GITHUB_REF_NAME" >> release_body.md
