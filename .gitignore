@@ -20,3 +20,6 @@ docs/preview-*.png
 docs/probe-*.png
 docs/*.png.tmp
 docs/icon
+
+# 任务台账只留本地：它是工作记录（含个人环境细节），不随仓库分发
+docs/task/
