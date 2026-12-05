@@ -228,9 +228,13 @@ final class MenuBarBoard: NSView {
         // 只认 id 的话，App 启动/退出（inactive 翻转）、未读数变化、名称变化都不会重绘，
         // 格子会一直停在旧状态——点一下还会按旧状态执行（例如把已运行的 App 当"未运行"从名单移除）
         func signaturePart(_ items: [Item]) -> String {
-            items.map { item in
-                "\(item.id)/\(item.hidden ? "h" : "v")/\(item.inactive ? "i" : "a")/\(item.badge ?? "")/\(item.name)"
-            }.joined(separator: "§")
+            let parts: [String] = items.map { item in
+                let section: String = item.hidden ? "h" : "v"
+                let state: String = item.inactive ? "i" : "a"
+                let badge: String = item.badge ?? ""
+                return item.id + "/" + section + "/" + state + "/" + badge + "/" + item.name
+            }
+            return parts.joined(separator: "§")
         }
         let signature = "H:" + signaturePart(hidden) + "|V:" + signaturePart(visible)
         canvas.filterQuery = filterQuery

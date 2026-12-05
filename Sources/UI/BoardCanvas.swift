@@ -157,9 +157,14 @@ final class BoardCanvas: NSView {
         // 角标数字要进签名：未读数变了，tooltip 与 AX 标签都得跟着更新
         // id 之外还要带上运行态 / 名称 / 角标：App 启动退出时格子位置没变，
         // 但 AX 的 value/help 与 tooltip 必须从"应用未运行"改成"已收进面板"
-        let tipSignature = slots.map {
-            $0.item.id + "/" + ($0.item.inactive ? "i" : "a") + "/" + $0.item.name + "/" + ($0.item.badge ?? "")
-        }.joined(separator: ",") + "@\(Int(width))"
+        // 拆成显式语句：写成一条长拼接时，旧版 Swift 编译器会报
+        // "unable to type-check this expression in reasonable time"（CI macos-15 实测）
+        let parts: [String] = slots.map { slot in
+            let state: String = slot.item.inactive ? "i" : "a"
+            let badge: String = slot.item.badge ?? ""
+            return slot.item.id + "/" + state + "/" + slot.item.name + "/" + badge
+        }
+        let tipSignature: String = parts.joined(separator: ",") + "@" + String(Int(width))
         if tipSignature != lastTipSignature {
             lastTipSignature = tipSignature
             removeAllToolTips()
