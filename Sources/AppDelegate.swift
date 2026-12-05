@@ -191,6 +191,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = registerOpen(goodOpen)
                 _ = registerToggle(goodToggle)
                 settings.applyHotKeyBindings(open: goodOpen, toggle: goodToggle)
+                statusBar?.setShortcutsHealthy(true)
+            } else {
+                // 首次启动就失败：没有历史组合可退。两组都撤掉，别留"一半能用"，
+                // 同时把提示改成"快捷键未生效"，并在启动时说明一次
+                hotKey.unregister()
+                collapseKey.unregister()
+                statusBar?.setShortcutsHealthy(false)
+                if !userInitiated {
+                    Store.shared.showToast("全局快捷键未生效：已被其他 App 占用，请在设置里换一组")
+                }
             }
             btlog("hotkey register failed open=\(statusOpen) toggle=\(statusToggle) reverted=\(appliedOpen != nil)")
             if userInitiated { Store.shared.showToast("该快捷键已被占用，请换一组") }
@@ -198,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         appliedOpen = openBinding
         appliedToggle = toggleBinding
+        statusBar?.setShortcutsHealthy(true)
         // 提示文案跟着实际键位走（tooltip / 右键菜单）
         statusBar?.refreshShortcutHints()
     }

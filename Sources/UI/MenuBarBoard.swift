@@ -137,7 +137,15 @@ final class MenuBarBoard: NSView {
 
         canvas.onToggle = { [weak self] item in self?.toggle(item) }
         canvas.onReorder = { [weak self] hidden, visible in
-            self?.store.saveBoardOrder(hidden.map(\.id) + visible.map(\.id))
+            guard let self else { return }
+            // 过滤态只显示子集：直接把当前两段落盘会把没显示出来的项从顺序里抹掉（23 条变 2 条）。
+            // 用完整列表做底，只把子集占用的位置按新相对顺序重排。
+            let allHidden = self.sorted(self.hiddenItems(applyFilter: false)).map(\.id)
+            let allVisible = self.sorted(self.visibleItems(applyFilter: false)).map(\.id)
+            self.store.saveBoardOrder(
+                BoardOrderMerge.merging(allHidden, reordered: hidden.map(\.id))
+                + BoardOrderMerge.merging(allVisible, reordered: visible.map(\.id))
+            )
         }
         canvas.onIgnore = { [weak self] item in
             guard let bid = MenuBarBoard.bundleID(of: item.id) else { return }
@@ -245,6 +253,13 @@ final class MenuBarBoard: NSView {
 
     @objc private func scrollBoundsChanged() {
         updateSectionBarActive()
+        // 滚动只改 clipView 的 bounds，不会触发画布 layout：无障碍元素的屏幕矩形要手动跟
+        canvas.refreshAccessibilityFrames()
+    }
+
+    /// 面板移动/缩放后同步 VoiceOver 的命中矩形
+    func refreshAccessibilityFrames() {
+        canvas.refreshAccessibilityFrames()
     }
 
     /// 视口中线落在哪一区，分段栏就高亮哪一区；内容一屏放得下时两区同色，不虚构「当前区」
@@ -299,7 +314,7 @@ final class MenuBarBoard: NSView {
         }.map(\.element)
     }
 
-    private func hiddenItems() -> [Item] {
+    private func hiddenItems(applyFilter: Bool = true) -> [Item] {
         var result: [Item] = []
         let own = Bundle.main.bundleIdentifier
 
@@ -328,7 +343,7 @@ final class MenuBarBoard: NSView {
             result.append(Item(id: "sys:\(entry.index)", name: entry.name, icon: icon, hidden: true,
                                searchKey: AppCatalog.searchKey(for: entry.name)))
         }
-        return result.filter(matchesQuery)
+        return applyFilter ? result.filter(matchesQuery) : result
     }
 
     /// 关键词匹配：名称包含，或拼音首字母 / 全拼包含
@@ -338,7 +353,7 @@ final class MenuBarBoard: NSView {
         return item.name.lowercased().contains(q) || item.searchKey.contains(q)
     }
 
-    private func visibleItems() -> [Item] {
+    private func visibleItems(applyFilter: Bool = true) -> [Item] {
         var result: [Item] = []
         let own = Bundle.main.bundleIdentifier
         var seen = Set<String>()
@@ -396,7 +411,7 @@ final class MenuBarBoard: NSView {
             result.append(Item(id: "sys:\(entry.index)", name: entry.name, icon: icon, hidden: false,
                                searchKey: AppCatalog.searchKey(for: entry.name)))
         }
-        return result.filter(matchesQuery)
+        return applyFilter ? result.filter(matchesQuery) : result
     }
 
     /// 菜单栏项标题是「纯未读数」（13 / 99+ / 1,024）时当作角标；带任何文字就仍按名称后缀处理，

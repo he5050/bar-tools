@@ -34,6 +34,11 @@ final class PanelView: NSView, NSTextFieldDelegate {
     /// 分区板实例（tidy 模式），用于串接键盘焦点环
     weak var board: MenuBarBoard?
 
+    /// 面板移动/滚动后同步 VoiceOver 命中区
+    func refreshAccessibilityFrames() {
+        board?.refreshAccessibilityFrames()
+    }
+
     /// 面板内容高度变化时通知外层调整窗口
     var onHeightChange: ((CGFloat) -> Void)?
     private(set) var desiredHeight: CGFloat = Theme.height

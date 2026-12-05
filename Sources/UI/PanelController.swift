@@ -108,6 +108,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .utilityWindow
+        // 允许拖面板背景移动；「记住面板上次打开的位置」才有东西可记
+        panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.delegate = self
 
@@ -162,10 +164,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// 这次是悬停打开的：鼠标离开面板就自动收起（只对悬停路径生效，点开的不跟鼠标）
     private var hoverOpened = false
     private var hoverWatch: Timer?
+    /// 本次打开时状态项在屏幕上的矩形：点/悬停只豁免这一块，不再豁免整条菜单栏
+    private var menuBarAnchor: NSRect?
 
     /// activateApp=false 给悬停展开用：不抢前台 App 的焦点，只把面板浮上来
     func show(anchor rawAnchor: NSRect?, activateApp: Bool = true) {
         let panel = ensurePanel()
+        let anchor = validAnchor(rawAnchor)
+        menuBarAnchor = anchor
         // 已在显示：只前置，不重算位置，避免重复打开时面板跳位
         if panel.isVisible {
             panel.orderFrontRegardless()
@@ -173,20 +179,21 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
 
         let size = NSSize(width: Theme.width, height: panelView?.desiredHeight ?? Theme.height)
-        let anchor = validAnchor(rawAnchor)
-
+        // 只有用户真的拖动过面板（panelFramePinned）才按记忆位置打开；
+        // 旧的 panelFrame 是每次 show 顺手写的，不代表用户摆过位置
+        let pinned = UserDefaults.standard.bool(forKey: "panelFramePinned")
         let frame: NSRect
-        if let anchor {
+        if activateApp, pinned, let remembered = rememberedFrame, let (_, visible) = validScreen(for: remembered) {
+            var r = remembered
+            r.size = size
+            frame = clamped(r, to: visible)
+        } else if let anchor {
             // 贴在状态栏按钮下方：水平对齐按钮中心，顶部压到菜单栏下沿
             let visible = screenContaining(anchor).visibleFrame
             var x = anchor.midX - size.width / 2
             x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
             let y = visible.maxY - size.height - 8
             frame = clamped(NSRect(x: x, y: y, width: size.width, height: size.height), to: visible)
-        } else if let remembered = rememberedFrame, let (_, visible) = validScreen(for: remembered) {
-            var r = remembered
-            r.size = size
-            frame = clamped(r, to: visible)
         } else {
             // 没有可信锚点时贴右上角：菜单栏工具的默认落点不该飘到屏幕中间或左上角
             let visible = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
@@ -195,8 +202,9 @@ final class PanelController: NSObject, NSWindowDelegate {
             frame = clamped(NSRect(x: x, y: y, width: size.width, height: size.height), to: visible)
         }
 
+        programmaticFrameChange = true
         panel.setFrame(frame, display: true)
-        rememberedFrame = panel.frame
+        programmaticFrameChange = false
         if activateApp {
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
@@ -240,7 +248,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         let top = frame.maxY
         frame.size.height = height
         frame.origin.y = top - height
+        programmaticFrameChange = true
         panel.setFrame(frame, display: true, animate: panel.isVisible)
+        programmaticFrameChange = false
+        panelView?.refreshAccessibilityFrames()
     }
 
     func showTidy() {
@@ -273,10 +284,9 @@ final class PanelController: NSObject, NSWindowDelegate {
             let point = NSEvent.mouseLocation
             guard !panel.frame.contains(point) else { return }
             if PanelInteraction.isMenuOpen { return }
-            // 点在菜单栏条带里的一律交给状态项自己处理：那里是「再点一下收起」的入口，
-            // 这里先 hide 会让按钮动作紧接着又 show 回来（日志里就是 hide + show 同一秒）
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
-               point.y > screen.visibleFrame.maxY {
+            // 只豁免自己的状态项：那是「再点一下收起」的入口，先 hide 会让按钮动作又 show 回来。
+            // 整条菜单栏都豁免的话，点 Apple 菜单 / 别的图标时面板不会收（实测）
+            if let anchor = self.menuBarAnchor, anchor.insetBy(dx: -4, dy: -6).contains(point) {
                 return
             }
             self.hide(reason: "outsideClick")
@@ -293,9 +303,9 @@ final class PanelController: NSObject, NSWindowDelegate {
             guard let self, let panel = self.panel, panel.isVisible, self.hoverOpened else { return }
             let point = NSEvent.mouseLocation
             if panel.frame.contains(point) { return }
-            // 回到菜单栏（状态项）区域不算离开：那里由悬停/点击自己处理，先收会闪
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
-               point.y > screen.visibleFrame.maxY {
+            // 回到自己的状态项不算离开：那里由悬停/点击自己处理，先收会闪。
+            // 移到别的菜单栏项/Apple 菜单则应该收起
+            if let anchor = self.menuBarAnchor, anchor.insetBy(dx: -4, dy: -6).contains(point) {
                 return
             }
             self.hide(reason: "hoverOut")
@@ -397,10 +407,27 @@ final class PanelController: NSObject, NSWindowDelegate {
         var frame = panel.frame
         frame.origin.x = visible.midX - frame.width / 2
         frame.origin.y = visible.maxY - frame.height - 8
+        programmaticFrameChange = true
         panel.setFrame(clamped(frame, to: visible), display: true)
+        programmaticFrameChange = false
+        panelView?.refreshAccessibilityFrames()
     }
 
     // MARK: - NSWindowDelegate
+
+    /// show / resize 里自己改 frame 不该被当成"用户摆了位置"
+    private var programmaticFrameChange = false
+
+    func windowDidMove(_ notification: Notification) {
+        panelView?.refreshAccessibilityFrames()
+        guard let panel, panel.isVisible, !programmaticFrameChange else { return }
+        // 高度变化/显示时的动画也会触发 didMove；只有鼠标按着拖才算用户摆了位置
+        guard NSEvent.pressedMouseButtons & 0x1 != 0 else { return }
+        guard store.rememberPanelFrame else { return }
+        rememberedFrame = panel.frame
+        UserDefaults.standard.set(true, forKey: "panelFramePinned")
+        btlog("panel moved frame=\(panel.frame)")
+    }
 
     func windowDidResignKey(_ notification: Notification) {
         // 右键菜单自己也是窗口，弹出时面板必然失 key——那不是"点了别处"

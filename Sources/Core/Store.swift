@@ -331,6 +331,11 @@ final class Store: ObservableObject {
         // 断言激活失败：菜单栏已回滚到上一次生效的集合，面板数据跟着退回去，别留"隐藏 N 却都在"
         MenuBarHider.shared.onAssertionFailure = { [weak self] in
             guard let self else { return }
+            guard MenuBarHider.shared.hasEverActivated else {
+                // 首次就失败：没有"上一次生效"可退，绝不能把用户名单清空写盘
+                self.showToast("菜单栏隐藏失败，已保留隐藏名单，可再点一次重试")
+                return
+            }
             self.hiddenApps = MenuBarHider.shared.appliedApps
             self.hiddenSystemItems = MenuBarHider.shared.appliedSystemItems
             self.persistHidden()

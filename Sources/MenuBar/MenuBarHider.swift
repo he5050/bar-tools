@@ -76,17 +76,20 @@ final class MenuBarHider {
     private let inventoryQueue = DispatchQueue(label: "bartools.hider.inventory", qos: .utility)
 
     private static func scanInstalledApps() -> Set<String> {
+        let started = Date()
         let fm = FileManager.default
         let home = NSHomeDirectory()
         // 用户真实会放 App 的地方都要覆盖：只扫 /Applications 与 ~/Applications 时，
         // 从下载目录、桌面、外接盘直接启动的 App 永远进不了白名单，状态项会被压成 0 高。
-        var roots: [(url: URL, deep: Bool)] = [
-            (URL(fileURLWithPath: "/Applications"), true),
-            (URL(fileURLWithPath: "/System/Applications"), true),
-            (URL(fileURLWithPath: "/System/Library/CoreServices/Applications"), true),
-            (URL(fileURLWithPath: home + "/Applications"), true),
-            (URL(fileURLWithPath: home + "/Downloads"), true),
-            (URL(fileURLWithPath: home + "/Desktop"), true)
+        // maxDepth 给用户目录封顶：桌面/下载里常有巨大的工程目录，整棵递归实测要 20s，
+        // 启动会卡在菜单栏图标出现之前；App 一般就在这两层内。
+        var roots: [(url: URL, maxDepth: Int)] = [
+            (URL(fileURLWithPath: "/Applications"), .max),
+            (URL(fileURLWithPath: "/System/Applications"), .max),
+            (URL(fileURLWithPath: "/System/Library/CoreServices/Applications"), .max),
+            (URL(fileURLWithPath: home + "/Applications"), 3),
+            (URL(fileURLWithPath: home + "/Downloads"), 2),
+            (URL(fileURLWithPath: home + "/Desktop"), 2)
         ]
         // 外接盘只看卷根和卷内 Applications 一层：整盘递归会在备份盘/素材盘上扫很久
         let volumeKeys: [URLResourceKey] = [.volumeIsLocalKey]
@@ -94,21 +97,28 @@ final class MenuBarHider {
                                            options: [.skipHiddenVolumes]) ?? [] where volume.path != "/" {
             let local = (try? volume.resourceValues(forKeys: Set(volumeKeys)))?.volumeIsLocal ?? false
             guard local else { continue }
-            roots.append((volume, false))
-            roots.append((volume.appendingPathComponent("Applications"), false))
+            roots.append((volume, 1))
+            roots.append((volume.appendingPathComponent("Applications"), 1))
         }
 
         var ids = Set<String>()
         for root in roots {
-            var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
-            if !root.deep { options.insert(.skipsSubdirectoryDescendants) }
+            let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
             guard let walker = fm.enumerator(at: root.url,
                                              includingPropertiesForKeys: [.isDirectoryKey],
                                              options: options) else { continue }
-            for case let url as URL in walker where url.pathExtension == "app" {
+            let baseDepth = root.url.pathComponents.count
+            for case let url as URL in walker {
+                let depth = url.pathComponents.count - baseDepth
+                if depth >= root.maxDepth,
+                   (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                    walker.skipDescendants()
+                }
+                guard url.pathExtension == "app" else { continue }
                 if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
             }
         }
+        btlog(String(format: "hider scan %.0fms apps=%d", Date().timeIntervalSince(started) * 1000, ids.count))
         return ids
     }
 
@@ -170,6 +180,9 @@ final class MenuBarHider {
     /// 上一次真正生效（激活成功）的隐藏集合：断言激活失败时按它回滚，面板不至于和菜单栏对不上
     private(set) var appliedApps: Set<String> = []
     private(set) var appliedSystemItems: Set<Int> = []
+    /// 是否至少成功激活过一次。首轮就失败时 applied* 还是空集合，
+    /// 拿它回滚会把用户的隐藏名单直接清空并落盘
+    private(set) var hasEverActivated = false
     /// 激活失败后回调：Store 用它把 hiddenApps / hiddenSystemItems 退回 applied 并提示
     var onAssertionFailure: (() -> Void)?
 
@@ -200,12 +213,15 @@ final class MenuBarHider {
                 if error == nil {
                     self.appliedApps = self.hiddenBundleIDs
                     self.appliedSystemItems = self.hiddenSystemItems
+                    self.hasEverActivated = true
                     return
                 }
                 // 激活失败：撤销并回滚到上一次生效的集合，避免系统处于半隐藏状态、
-                // 面板却还写着"隐藏 N"
-                self.hiddenBundleIDs = self.appliedApps
-                self.hiddenSystemItems = self.appliedSystemItems
+                // 面板却还写着"隐藏 N"。从没成功过时 applied* 是空集合，不能拿来回滚
+                if self.hasEverActivated {
+                    self.hiddenBundleIDs = self.appliedApps
+                    self.hiddenSystemItems = self.appliedSystemItems
+                }
                 self.expand()
                 self.onAssertionFailure?()
                 NSLog("BarTools: 隐藏断言激活失败，已回滚")

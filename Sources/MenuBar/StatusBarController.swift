@@ -14,6 +14,8 @@ final class StatusBarController {
     /// 快捷键文案由 AppDelegate 注入：改键后提示要跟着变，不能写死 ⌃⌥B
     var openShortcutText: () -> String = { "⌃⌥B" }
     var collapseShortcutText: () -> String = { "⌃⌥H" }
+    /// 全局热键没注册成功（被别的 App 占用）时提示里要明说，不能装作可用
+    private(set) var shortcutsHealthy = true
 
     private var hoverTimer: Timer?
     private var trackingArea: NSTrackingArea?
@@ -49,7 +51,15 @@ final class StatusBarController {
     }
 
     private func tooltipText() -> String {
-        "BarTools · \(openShortcutText()) 唤出"
+        shortcutsHealthy
+            ? "BarTools · \(openShortcutText()) 唤出"
+            : "BarTools · 快捷键未生效（\(openShortcutText()) 被占用）"
+    }
+
+    func setShortcutsHealthy(_ healthy: Bool) {
+        guard shortcutsHealthy != healthy else { return }
+        shortcutsHealthy = healthy
+        refreshShortcutHints()
     }
 
     /// 改完快捷键后刷新提示文案（tooltip + 右键菜单每次弹出时现算）
@@ -89,9 +99,8 @@ final class StatusBarController {
         guard let statusItem else { return }
         let menu = NSMenu()
         menu.addItem(withTitle: "整理菜单栏", action: #selector(openTidy), keyEquivalent: "")
-        let collapseTitle = collapsedState()
-            ? "展开菜单栏图标 \(collapseShortcutText())"
-            : "收起菜单栏图标 \(collapseShortcutText())"
+        let collapseTitle = (collapsedState() ? "展开菜单栏图标 " : "收起菜单栏图标 ")
+            + (shortcutsHealthy ? collapseShortcutText() : "（快捷键未生效）")
         let collapseItem = NSMenuItem(
             title: collapseTitle,
             action: #selector(toggleCollapse),

@@ -200,6 +200,23 @@ final class BoardCanvas: NSView {
         }
     }
 
+    /// 无障碍元素的 frame 是建时算好的屏幕矩形；滚动、移窗、改高度都不会重建元素，
+    /// 这里按当前几何重算一遍，VoiceOver 的命中区才不会停在旧位置。
+    func refreshAccessibilityFrames() {
+        guard !axElements.isEmpty, axElements.count == slots.count else { return }
+        let windowOrigin = window.map { $0.convertPoint(toScreen: .zero) }
+        for (element, slot) in zip(axElements, slots) {
+            if let windowOrigin {
+                let inWindow = convert(slot.rect, to: nil)
+                element.setAccessibilityFrame(NSRect(x: windowOrigin.x + inWindow.minX,
+                                                     y: windowOrigin.y + inWindow.minY,
+                                                     width: inWindow.width, height: inWindow.height))
+            } else {
+                element.setAccessibilityFrame(slot.rect)
+            }
+        }
+    }
+
     private func rebuildAXElements() {
         axElements = slots.map { slot in
             let element = SlotAXElement()
@@ -231,6 +248,7 @@ final class BoardCanvas: NSView {
         guard width > 10 else { return }
         computeGeometry(width: width)
         syncDecorations(width: width)
+        refreshAccessibilityFrames()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -527,6 +545,12 @@ final class BoardCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         downPoint = point
         pressed = hitSlot(point)
+        if pressed == nil {
+            // 空白处按下 = 拖面板：画布铺满整个内容区，不把这块让给窗口，
+            // isMovableByWindowBackground 就永远轮不到（表现是面板根本拖不动）
+            window?.performDrag(with: event)
+            return
+        }
         if let pressed {
             // 鼠标按下不建立「选中」：选中环只属于键盘导航，拖动里出现一圈强调色是纯噪音
             selectedID = nil

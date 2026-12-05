@@ -17,6 +17,7 @@ run() {
   "$OUT/$name"
 }
 
+run BoardOrderMergeTests "$ROOT/Sources/Core/BoardOrderMerge.swift"
 run BackupDocumentTests "$ROOT/Sources/Core/BackupDocument.swift"
 run IgnoredAppChoiceTests "$ROOT/Sources/Core/IgnoredAppChoice.swift"
 run ScanCompletionCoordinatorTests "$ROOT/Sources/Core/ScanCompletionCoordinator.swift"
