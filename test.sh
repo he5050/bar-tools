@@ -22,4 +22,15 @@ run BackupDocumentTests "$ROOT/Sources/Core/BackupDocument.swift"
 run IgnoredAppChoiceTests "$ROOT/Sources/Core/IgnoredAppChoice.swift"
 run ScanCompletionCoordinatorTests "$ROOT/Sources/Core/ScanCompletionCoordinator.swift"
 
+# Panel movement is an AppKit boundary behavior; instantiate the real controller
+# and assert that its icon canvas is not treated as draggable window background.
+APP_SOURCES=$(find "$ROOT/Sources" -name '*.swift' ! -name 'main.swift' | sort)
+echo "==> PanelWindowMovementTests"
+# shellcheck disable=SC2086
+swiftc -target arm64-apple-macos13.0 -swift-version 5 \
+  -o "$OUT/PanelWindowMovementTests" \
+  "$ROOT/Tests/PanelWindowMovementTests.swift" $APP_SOURCES \
+  -framework AppKit -framework Carbon -framework ApplicationServices
+"$OUT/PanelWindowMovementTests"
+
 echo "==> 全部通过"

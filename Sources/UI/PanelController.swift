@@ -114,8 +114,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .utilityWindow
-        // 允许拖面板背景移动；「记住面板上次打开的位置」才有东西可记
-        panel.isMovableByWindowBackground = true
+        // 图标画布有自己的拖拽手势；禁用整窗背景拖动，避免两个拖动同时生效。
+        // 空白画布与页脚抓手通过 performDrag 显式移动面板。
+        panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.delegate = self
 
