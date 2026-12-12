@@ -244,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MenuBarHider.shared.expand()
         Store.shared.persist()
     }
 }

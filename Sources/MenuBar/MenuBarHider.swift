@@ -19,8 +19,16 @@ final class MenuBarHider {
     private var configurationClass: AnyObject?
     private var assertionClass: AnyObject?
     private var assertion: AnyObject?
+    private var assertionGeneration = 0
+    private var clockClickBridge: NotificationCenterClickBridge?
+    private var clockInteractionSuspended = false
+    private let nativeAllowList = MenuBarNativeAllowList27()
+    private var usingNativeAllowList = false
+    private var restoreNativeAllowListAfterAssertion = false
+    private(set) var nativeHiddenBundleIDs: Set<String> = []
 
     private(set) var isAvailable = false
+    private(set) var assessmentAvailable = false
     private(set) var isCollapsed = false
     private var hiddenBundleIDs: Set<String> = []
     private var hiddenSystemItems: Set<Int> = []
@@ -44,6 +52,10 @@ final class MenuBarHider {
 
     private init() {
         load()
+        // 原生开关不依赖评估模式；框架不可用时仍可管理第三方 App。
+        let nativeAvailable = nativeAllowList.isAvailable
+        btlog("hider native allow-list available=\(nativeAvailable)")
+        if nativeAvailable { isAvailable = true }
     }
 
     // MARK: - 加载
@@ -69,6 +81,7 @@ final class MenuBarHider {
         configurationClass = cfg
         assertionClass = asr
         isAvailable = true
+        assessmentAvailable = true
         // 同步建好清单（实测 ~60ms / 140 个 App）：第一次断言就得用全量名单，
         // 否则这期间启动的 App 状态项会被系统拒掉，之后补不回来
         installedBundleIDs = Self.scanInstalledApps()
@@ -253,6 +266,12 @@ final class MenuBarHider {
     /// 由 Store 的运行集合轮询驱动（NSWorkspace 启停通知在本机收不到，别指望它）。
     func syncRunningApps() {
         guard isAvailable else { return }
+        if usingNativeAllowList, isCollapsed {
+            // 系统在状态项第一次创建后才登记应用；重复应用只写确有变化的字段。
+            do { _ = try nativeAllowList.apply(hidden: hiddenBundleIDs) }
+            catch { btlog("native menu bar sync failed: \(error.localizedDescription)") }
+            return
+        }
         // 运行中但磁盘清单没有的独立 App，直接加入运行期白名单；不要因此触发
         // Desktop/Downloads 深扫（TCC + 20s 卡顿的根因）。
         var changed = false
@@ -294,6 +313,7 @@ final class MenuBarHider {
     }
 
     private func pollNewApps() {
+        guard !clockInteractionSuspended else { return }
         guard isAvailable, isCollapsed else {
             stopLaunchWatch()
             return
@@ -313,6 +333,15 @@ final class MenuBarHider {
         }
         if changed {
             guard isCollapsed else { return }
+            if usingNativeAllowList {
+                do {
+                    let missing = try nativeAllowList.apply(hidden: hiddenBundleIDs)
+                    btlog("native menu bar launch sync pending=\(missing.sorted())")
+                } catch {
+                    btlog("native menu bar launch sync failed: \(error.localizedDescription)")
+                }
+                return
+            }
             // 新 App 的状态项只在“未限制”状态下才会真正画出来。先把断言撤掉，
             // 给它一个短暂窗口创建状态项，再把新 bundle id 并入白名单重建断言；
             // 单靠更新 allowed 列表，系统不会补画已经创建失败的那一枚。
@@ -335,7 +364,47 @@ final class MenuBarHider {
     /// 收起：hidden 里的 App 不再画图标，hiddenSystem 里的系统项也不再画
     @discardableResult
     func collapse(hiding hidden: Set<String>, systemItems hiddenSystem: Set<Int> = []) -> Bool {
+        btlog("hider collapse requested apps=\(hidden.count) system=\(hiddenSystem.sorted()) native=\(nativeAllowList.isAvailable)")
         guard isAvailable else { return false }
+        // 只有固定系统项隐藏才需要旧的评估模式；普通 App 使用原生允许开关，
+        // 日期点击不再撤销任何断言，也不安装点击桥接。
+        let needsAssessment = hiddenSystem.contains { $0 < 100 }
+        if needsAssessment, !assessmentAvailable { return false }
+        if !needsAssessment, nativeAllowList.isAvailable {
+            do {
+                let missing = try nativeAllowList.apply(hidden: hidden)
+                btlog("native menu bar preference write completed pending=\(missing.sorted())")
+                pendingAllowRebuild?.cancel()
+                pendingAllowRebuild = nil
+                stopLaunchWatch()
+                expandWithoutNotify()
+                clockInteractionSuspended = false
+                clockClickBridge?.stop()
+                clockClickBridge = nil
+                hiddenBundleIDs = hidden
+                hiddenSystemItems = hiddenSystem
+                usingNativeAllowList = true
+                nativeHiddenBundleIDs = hidden.subtracting(missing)
+                isCollapsed = true
+                appliedApps = nativeHiddenBundleIDs
+                appliedSystemItems = hiddenSystem
+                hasEverActivated = true
+                btlog("native menu bar applied hidden=\(hidden.count) pending=\(missing.sorted())")
+                onStateChange?()
+                return true
+            } catch {
+                // 原生偏好写入失败不悄悄降级到会闪动的评估模式。
+                btlog("native menu bar apply failed: \(error.localizedDescription)")
+                return false
+            }
+        }
+        if usingNativeAllowList {
+            // 先让评估模式接管，再恢复原生开关，避免模式切换时图标短暂出现。
+            usingNativeAllowList = false
+            isCollapsed = false
+            nativeHiddenBundleIDs = []
+            restoreNativeAllowListAfterAssertion = true
+        }
         // 集合没变就别重建断言：每次 rebuild 都要先撤旧断言，撤的一瞬间所有已隐藏图标
         // 会重新画出来再消失（整条菜单栏闪一下）。扫描后的对齐、重复点同一项都会走到这里
         if isCollapsed, hidden == hiddenBundleIDs, hiddenSystem == hiddenSystemItems {
@@ -369,13 +438,32 @@ final class MenuBarHider {
             sendV0(assertion, NSSelectorFromString("invalidate"))
         }
         assertion = nil
+        assertionGeneration += 1
         isCollapsed = false
+        clockInteractionSuspended = false
+        clockClickBridge?.stop()
+        clockClickBridge = nil
+        nativeAllowList.restoreOwnedChanges()
+        usingNativeAllowList = false
+        restoreNativeAllowListAfterAssertion = false
+        nativeHiddenBundleIDs = []
         onStateChange?()
     }
 
     // MARK: - 断言
 
     private func rebuildAssertion() {
+        if usingNativeAllowList {
+            do {
+                let missing = try nativeAllowList.apply(hidden: hiddenBundleIDs)
+                nativeHiddenBundleIDs = hiddenBundleIDs.subtracting(missing)
+                appliedApps = nativeHiddenBundleIDs
+            }
+            catch { btlog("native menu bar refresh failed: \(error.localizedDescription)") }
+            return
+        }
+        // 日期点击恢复期间只更新目标名单，等系统处理点击后再建新断言。
+        guard !clockInteractionSuspended else { return }
         expandWithoutNotify()
         isCollapsed = false
         guard let config = makeConfiguration() else { return }
@@ -384,14 +472,25 @@ final class MenuBarHider {
         let fresh = send1(alloced, NSSelectorFromString("init"), config)
         assertion = fresh
         isCollapsed = true
+        let generation = assertionGeneration
+        let targetApps = hiddenBundleIDs
+        let targetSystemItems = hiddenSystemItems
+        btlog("hider assertion activation requested generation=\(generation)")
 
         let handler: @convention(block) (AnyObject?) -> Void = { [weak self] error in
             guard let self else { return }
+            btlog("hider assertion activation callback generation=\(generation) error=\(error.map { String(describing: $0) } ?? "nil")")
             DispatchQueue.main.async {
+                guard self.assertionGeneration == generation, self.isCollapsed else { return }
                 if error == nil {
-                    self.appliedApps = self.hiddenBundleIDs
-                    self.appliedSystemItems = self.hiddenSystemItems
+                    self.appliedApps = targetApps
+                    self.appliedSystemItems = targetSystemItems
                     self.hasEverActivated = true
+                    if self.restoreNativeAllowListAfterAssertion {
+                        self.restoreNativeAllowListAfterAssertion = false
+                        self.nativeAllowList.restoreOwnedChanges()
+                    }
+                    self.updateClockClickBridge()
                     return
                 }
                 // 激活失败：撤销并回滚到上一次生效的集合，避免系统处于半隐藏状态、
@@ -410,10 +509,42 @@ final class MenuBarHider {
     }
 
     private func expandWithoutNotify() {
+        assertionGeneration += 1
         if let assertion {
             sendV0(assertion, NSSelectorFromString("invalidate"))
         }
         assertion = nil
+    }
+
+    private func updateClockClickBridge() {
+        guard !usingNativeAllowList else {
+            clockClickBridge?.stop()
+            clockClickBridge = nil
+            return
+        }
+        guard !hiddenSystemItems.contains(2) else {
+            clockClickBridge?.stop()
+            clockClickBridge = nil
+            return
+        }
+        guard clockClickBridge == nil else { return }
+        let bridge = NotificationCenterClickBridge(suspend: { [weak self] in
+            guard let self, self.isCollapsed else { return }
+            self.clockInteractionSuspended = true
+            self.expandWithoutNotify()
+            btlog("hider clock click: temporarily released restriction")
+        }, resume: { [weak self] in
+            guard let self, self.isCollapsed, self.clockInteractionSuspended else { return }
+            self.clockInteractionSuspended = false
+            self.rebuildAssertion()
+            btlog("hider clock click: restored restriction")
+        })
+        if bridge.start() {
+            clockClickBridge = bridge
+            btlog("hider clock click: event tap enabled")
+        } else {
+            btlog("hider clock click: event tap unavailable (existing accessibility permission required)")
+        }
     }
 
     /// 白名单 = 未被隐藏的系统项 + 所有已安装 / 正在运行的 App（去掉隐藏名单）+ 自己。

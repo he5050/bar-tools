@@ -371,7 +371,9 @@ final class MenuBarBoard: NSView {
         for item in store.menuBarItems {
             let app = NSRunningApplication(processIdentifier: item.pid)
             guard let bundleID = app?.bundleIdentifier,
-                  bundleID != own, !store.isAppHidden(bundleID), !store.isIgnored(bundleID) else { continue }
+                  bundleID != own, !store.isAppHidden(bundleID),
+                  !MenuBarHider.shared.nativeHiddenBundleIDs.contains(bundleID),
+                  !store.isIgnored(bundleID) else { continue }
             let icon = IconCache.shared.icon(pid: item.pid)
             // 同一个 App 在菜单栏上可能有多枚图标，按扫描 id 区分；名字用 AX 标题区分
             let base = app?.localizedName ?? item.appName
@@ -389,7 +391,8 @@ final class MenuBarBoard: NSView {
         // 1.5 刚放回菜单栏、扫描还没跟上的 App：先占位，等扫描确认后再交回正常流程
         pendingVisibleApps.subtract(seen)
         for bundleID in pendingVisibleApps.sorted() where !seen.contains(bundleID) {
-            guard !store.isAppHidden(bundleID), !store.isIgnored(bundleID),
+            guard !store.isAppHidden(bundleID),
+                  !MenuBarHider.shared.nativeHiddenBundleIDs.contains(bundleID), !store.isIgnored(bundleID),
                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
             seen.insert(bundleID)
             let name = app.localizedName ?? bundleID
@@ -403,7 +406,8 @@ final class MenuBarBoard: NSView {
         //    候选 = 已知个案 + 偏好域探测到的（StatusItemProbe），不广撒网
         let extraBundleIDs = Array(store.noAXMenuBarApps).sorted()
         for bundleID in extraBundleIDs {
-            guard !seen.contains(bundleID), !store.isAppHidden(bundleID), !store.isIgnored(bundleID),
+            guard !seen.contains(bundleID), !store.isAppHidden(bundleID),
+                  !MenuBarHider.shared.nativeHiddenBundleIDs.contains(bundleID), !store.isIgnored(bundleID),
                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
             seen.insert(bundleID)
             let icon = IconCache.shared.icon(pid: app.processIdentifier)

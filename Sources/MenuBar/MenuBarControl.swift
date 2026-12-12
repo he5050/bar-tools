@@ -26,7 +26,8 @@ enum MenuBarControls {
     static func isControllable(entryID id: String) -> Bool {
         switch control(forEntryID: id) {
         case .preference: return true
-        case .bundleID, .systemIndex: return MenuBarHider.shared.isAvailable
+        case .bundleID: return MenuBarHider.shared.isAvailable
+        case .systemIndex: return MenuBarHider.shared.assessmentAvailable
         case .none: return false
         }
     }
