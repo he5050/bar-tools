@@ -23,6 +23,7 @@ run IgnoredAppChoiceTests "$ROOT/Sources/Core/IgnoredAppChoice.swift"
 run ScanCompletionCoordinatorTests "$ROOT/Sources/Core/ScanCompletionCoordinator.swift"
 run NotificationCenterClickBridgeTests "$ROOT/Sources/MenuBar/NotificationCenterClickBridge.swift"
 run TrackedApplications27Tests "$ROOT/Sources/MenuBar/TrackedApplications27.swift"
+run StatusItemProbeTests "$ROOT/Sources/MenuBar/StatusItemProbe.swift"
 
 # Panel movement is an AppKit boundary behavior; instantiate the real controller
 # and assert that its icon canvas is not treated as draggable window background.

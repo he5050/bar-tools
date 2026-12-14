@@ -701,7 +701,8 @@ final class Store: ObservableObject {
         let previous = menuBarItems
         DispatchQueue.global(qos: .userInitiated).async {
             let started = Date()
-            var items = StatusItemScanner.scan()
+            let scanResult = StatusItemScanner.scan()
+            var items = scanResult.items
             // 整轮扫描不经意就会漏 1~3 个图标（实测 items 在 11~15 之间跳）。
             // 对"上一轮有、这一轮没扫到、进程还在"的条目先定向重扫一次，
             // 命中就补回来，避免格子闪一下又冒出来
@@ -720,9 +721,8 @@ final class Store: ObservableObject {
             let axBundleIDs = Set(items.compactMap {
                 NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier
             })
-            let noAX = StatusItemProbe.isEnabled
-                ? StatusItemProbe.bundleIDsWithStatusItemPref(excluding: axBundleIDs)
-                : []
+            let noAX = StatusItemProbe.bundleIDsWithStatusItemPref(
+                excluding: axBundleIDs, includingAXFailures: scanResult.failedBundleIDs)
             btlog("menuBar scan \(Int(Date().timeIntervalSince(started) * 1000))ms items=\(items.count) noAX=\(noAX.count)")
             DispatchQueue.main.async {
                 // 输入法/聚焦这类走偏好域的项以系统为准：用户在系统设置里改过，面板要跟上

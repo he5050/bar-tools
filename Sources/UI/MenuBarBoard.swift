@@ -91,6 +91,10 @@ final class MenuBarBoard: NSView {
         store.$menuBarItems.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.setNeedsReload() }
             .store(in: &bag)
+        // AX 无法枚举的状态项通过偏好兜底发现；候选集合变化也必须触发面板重绘。
+        store.$noAXMenuBarApps.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.setNeedsReload() }
+            .store(in: &bag)
         store.$hiddenApps.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.setNeedsReload() }
             .store(in: &bag)

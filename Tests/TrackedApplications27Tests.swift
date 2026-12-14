@@ -27,6 +27,20 @@ struct TrackedApplications27Tests {
         precondition(TrackedApplications27.allowedStates(in: restored.array)["com.example.allowed"] == true)
         precondition(TrackedApplications27.allowedStates(in: restored.array)["com.example.user-disabled"] == false)
 
+        let staleLocation: [Any] = [
+            ["bundle": ["_0": "com.example.stale-location"]],
+            ["location": ["bundle": ["_0": "com.example.stale-location"]],
+             "menuItemLocations": [["adhocBinary": ["_0": ["relative": "file:///tmp/old-test"]]]],
+             "isAllowed": false]
+        ]
+        let repaired = TrackedApplications27.ensureBundleLocations(
+            for: ["com.example.stale-location"], in: staleLocation)
+        precondition(repaired.changed == ["com.example.stale-location"])
+        let locations = (repaired.array[1] as? [String: Any])?["menuItemLocations"] as? [[String: Any]]
+        precondition(locations?.contains {
+            (($0["bundle"] as? [String: Any])?["_0"] as? String) == "com.example.stale-location"
+        } == true, "A stale adhoc location must gain its bundle location")
+
         let roundTrip = try TrackedApplications27.decode(TrackedApplications27.encode(restored.array))
         precondition(TrackedApplications27.allowedStates(in: roundTrip ?? []) ==
                      TrackedApplications27.allowedStates(in: original))

@@ -88,9 +88,10 @@ final class MenuBarNativeAllowList27 {
         owned.formUnion(toDisallow)
         if owned != previouslyOwned { try writeJournal(owned) }
 
-        let denied = TrackedApplications27.settingAllowed(false, for: toDisallow, in: original)
+        let located = TrackedApplications27.ensureBundleLocations(for: concealedSwitches, in: original)
+        let denied = TrackedApplications27.settingAllowed(false, for: toDisallow, in: located.array)
         let allowed = TrackedApplications27.settingAllowed(true, for: toAllow, in: denied.array)
-        if !denied.changed.isEmpty || !allowed.changed.isEmpty {
+        if !located.changed.isEmpty || !denied.changed.isEmpty || !allowed.changed.isEmpty {
             try preferences.write(allowed.array)
             let actual = TrackedApplications27.allowedStates(in: try preferences.read())
             guard denied.changed.allSatisfy({ actual[$0] == false }),

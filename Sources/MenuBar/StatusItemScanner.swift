@@ -2,6 +2,10 @@ import AppKit
 import ApplicationServices
 
 enum StatusItemScanner {
+    struct ScanResult {
+        let items: [MenuBarItemInfo]
+        let failedBundleIDs: Set<String>
+    }
     /// 系统托管的图标（电池、Wi-Fi、输入法、Spotlight 等）无法被第三方重排，直接跳过。
     /// 按 bundle id 判，不要按进程名判——进程名会本地化，也有 `com.apple.campo`（进程名
     /// 就叫 "Siri"）这种身兼两角的，名字匹配必错。
@@ -26,7 +30,7 @@ enum StatusItemScanner {
     private static var scanRound = 0
 
     /// 通过辅助功能枚举当前菜单栏上的第三方图标及其屏幕位置
-    static func scan() -> [MenuBarItemInfo] {
+    static func scan() -> ScanResult {
         let myPID = ProcessInfo.processInfo.processIdentifier
         streakLock.lock()
         scanRound += 1
@@ -47,6 +51,7 @@ enum StatusItemScanner {
         // 每个 App 的 AX 查询互不相关，并发跑：20 个 App 从串行数秒压到几百毫秒
         var items: [MenuBarItemInfo] = []
         var failed: [NSRunningApplication] = []
+        var failedBundleIDs: Set<String> = []
         var emptyPIDs: [Int32] = []
         var foundPIDs: [Int32] = []
         let lock = NSLock()
@@ -57,6 +62,7 @@ enum StatusItemScanner {
             items.append(contentsOf: result.items)
             if result.items.isEmpty && !result.failed { emptyPIDs.append(running.processIdentifier) }
             if !result.items.isEmpty { foundPIDs.append(running.processIdentifier) }
+            if result.failed, let bundleID = running.bundleIdentifier { failedBundleIDs.insert(bundleID) }
             // 只把"没有 Dock 图标、很可能是菜单栏 App"的失败项留到第二轮重试
             if result.failed, running.activationPolicy == .accessory { failed.append(running) }
             lock.unlock()
@@ -94,7 +100,8 @@ enum StatusItemScanner {
             }
         }
 
-        return items.sorted { $0.frame.minX < $1.frame.minX }
+        return ScanResult(items: items.sorted { $0.frame.minX < $1.frame.minX },
+                          failedBundleIDs: failedBundleIDs)
     }
 
     /// 定向重扫单个进程：列表里某个图标这一轮没扫到时，先问它本人一次再决定删不删。

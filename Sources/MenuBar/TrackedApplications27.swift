@@ -40,6 +40,29 @@ enum TrackedApplications27 {
         return (result, changed)
     }
 
+    /// MenuBarAgent can retain an old adhoc location when an app is rebuilt or moved.
+    /// Keep existing locations, but ensure the bundle location is present so the
+    /// allow-list entry applies to the currently registered menu item.
+    static func ensureBundleLocations(for bundleIDs: Set<String>, in array: [Any])
+        -> (array: [Any], changed: Set<String>) {
+        guard !bundleIDs.isEmpty else { return (array, []) }
+        var result = array
+        var changed = Set<String>()
+        for entry in entries(in: array) where bundleIDs.contains(entry.bundleID) {
+            guard var value = array[entry.valueIndex] as? [String: Any] else { continue }
+            var locations = value["menuItemLocations"] as? [[String: Any]] ?? []
+            let hasBundleLocation = locations.contains {
+                (($0["bundle"] as? [String: Any])?["_0"] as? String) == entry.bundleID
+            }
+            guard !hasBundleLocation else { continue }
+            locations.append(["bundle": ["_0": entry.bundleID]])
+            value["menuItemLocations"] = locations
+            result[entry.valueIndex] = value
+            changed.insert(entry.bundleID)
+        }
+        return (result, changed)
+    }
+
     static func decode(_ data: Data) -> [Any]? {
         try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any]
     }

@@ -28,7 +28,8 @@ enum StatusItemProbe {
 
     /// 当前运行中、有状态项痕迹但没被 AX 扫到的 App
     /// - Parameter excluding: 已由 AX 枚举到的 bundle id，避免同一枚图标重复出现
-    static func bundleIDsWithStatusItemPref(excluding: Set<String>) -> Set<String> {
+    static func bundleIDsWithStatusItemPref(excluding: Set<String>,
+                                            includingAXFailures failedBundleIDs: Set<String> = []) -> Set<String> {
         var result: Set<String> = []
         for app in NSWorkspace.shared.runningApplications {
             guard let bundleID = app.bundleIdentifier,
@@ -36,8 +37,14 @@ enum StatusItemProbe {
                   !bundleID.hasPrefix("com.apple."),
                   !excluding.contains(bundleID),
                   !knownNoise.contains(bundleID),
-                  app.activationPolicy != .prohibited else { continue }
-            if hasStatusItemPref(bundleID) { result.insert(bundleID) }
+                  app.activationPolicy != .prohibited,
+                  isEnabled || failedBundleIDs.contains(bundleID) else { continue }
+            let hasPositionPreference = hasStatusItemPref(bundleID)
+            if shouldProbe(bundleID, probeEnabled: isEnabled,
+                           failedBundleIDs: failedBundleIDs,
+                           hasPositionPreference: hasPositionPreference) {
+                result.insert(bundleID)
+            }
         }
         return result
     }
@@ -58,6 +65,13 @@ enum StatusItemProbe {
         let value = readPrefDomain(bundleID)
         cache[bundleID] = value
         return value
+    }
+
+    /// Keep the default probe narrow: only opt in a failed AX target when it also has
+    /// a live process and the caller confirms the status-item preference key.
+    static func shouldProbe(_ bundleID: String, probeEnabled: Bool,
+                            failedBundleIDs: Set<String>, hasPositionPreference: Bool) -> Bool {
+        hasPositionPreference && (probeEnabled || failedBundleIDs.contains(bundleID))
     }
 
     private static func readPrefDomain(_ bundleID: String) -> Bool {
